@@ -15,10 +15,10 @@ desktop  0   RTX 4090  idle?  240/24564          1%
 
 ## Quick start
 
-Build from a checkout on Linux with a current stable Rust toolchain.
+Install on Linux with a current stable Rust toolchain.
 
 ```sh
-cargo install --path . --locked
+cargo install --git https://github.com/daylight-00/vq --locked
 vq --init
 ```
 
@@ -69,6 +69,26 @@ vq -n cluster              # one row per Slurm node
 vq cluster desktop         # selected hosts
 vq -j                      # your jobs on all configured Slurm clusters
 vq -j cluster              # your jobs on one cluster
+vq -u                      # running jobs, CPUs and GPUs by Slurm user
+vq -fn -g a100 -c 2        # nodes with at least two free A100 GPUs
+vq -f --json               # machine-readable results
+```
+
+The model filter (`-g`) matches a case-insensitive substring. The count
+filter (`-c`) checks free cards on each machine before grouping. It can
+combine models unless you specify a model filter. Use `-n` for node names.
+Set `NO_COLOR=1` to disable colored headings in interactive terminals.
+
+The user summary uses `scontrol show job -o` and includes only running jobs
+visible to your account. GPU counts use the aggregate gres/gpu allocation.
+
+With `--json`, stdout contains a single object with `hosts` and `errors`
+keyed by configured host name. Successful hosts map to arrays of records
+with kind slurm, workstation, job or user. Failed hosts map to messages
+in errors and the command exits with status 1. For example,
+
+```sh
+vq -fn --json | jq '.hosts.cluster[] | {node, gpus}'
 ```
 
 Slurm counts come from configured GPU resources minus allocated resources.
@@ -83,7 +103,7 @@ estimate requires no detected compute process and both memory use and GPU
 utilization strictly below the configured limits. Defaults are 1024 MiB and
 10 percent. This snapshot does not reserve a device.
 
-If one host fails, the others still report results. Errors go to stderr and
+If one host fails, the others still report results. In text mode errors go to stderr and
 the command exits with status 1.
 
 ## Submit an existing script
