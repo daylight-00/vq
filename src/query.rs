@@ -1,6 +1,7 @@
 use crate::{
     Cli,
     config::{Host, Kind},
+    row::{Allocation, Row},
 };
 use anyhow::{Context, Result, bail, ensure};
 use indexmap::IndexMap;
@@ -13,7 +14,7 @@ nvidia-smi --query-gpu=index,uuid,name,memory.used,memory.total,utilization.gpu 
 echo ---apps---
 nvidia-smi --query-compute-apps=gpu_uuid,pid --format=csv,noheader";
 
-pub type Rows = Vec<Vec<String>>;
+pub type Rows = Vec<Row>;
 pub fn run(host: &str, command: &str, timeout: u32) -> Result<String> {
     let mut cmd = Command::new("timeout");
     cmd.args(["-k", "2", &timeout.to_string()]);
@@ -48,16 +49,26 @@ pub fn run(host: &str, command: &str, timeout: u32) -> Result<String> {
 
 pub fn query(name: &str, h: &Host, args: &Cli) -> Result<Rows> {
     let host = h.host.as_deref().unwrap_or(name);
-    let mut rows = match &h.kind {
+    match &h.kind {
+        Kind::Slurm { .. } if args.users => users(&run(host, "scontrol show job -o", 15)?),
         Kind::Slurm { .. } if args.jobs => run(host, JOBS, 15)?
             .lines()
             .map(|line| {
-                let fields: Vec<_> = line.splitn(6, '|').map(String::from).collect();
-                ensure!(fields.len() == 6, "unexpected squeue output");
-                Ok(fields)
+                let fields: Vec<_> = line.splitn(6, '|').collect();
+                let [id, partition, state, elapsed, node_or_reason, name] = fields[..] else {
+                    bail!("unexpected squeue output")
+                };
+                Ok(Row::Job {
+                    id: id.into(),
+                    partition: partition.into(),
+                    state: state.into(),
+                    elapsed: elapsed.into(),
+                    node_or_reason: node_or_reason.into(),
+                    name: name.into(),
+                })
             })
-            .collect::<Result<Rows>>()?,
-        Kind::Slurm { exclude } => slurm(&run(host, SLURM, 15)?, exclude, args.nodes, args.free)?,
+            .collect(),
+        Kind::Slurm { exclude } => slurm(&run(host, SLURM, 15)?, exclude, args),
         Kind::Workstation {
             idle_memory_mib,
             idle_util_pct,
@@ -65,16 +76,52 @@ pub fn query(name: &str, h: &Host, args: &Cli) -> Result<Rows> {
             &run(host, GPU, 15)?,
             idle_memory_mib.unwrap_or(1024),
             idle_util_pct.unwrap_or(10),
-            args.free,
-        )?,
-    };
-    for row in &mut rows {
-        row.insert(0, name.into())
+            args,
+        ),
     }
-    Ok(rows)
 }
 
-fn workstation(data: &str, mem: u64, percent: u64, free: bool) -> Result<Rows> {
+fn users(data: &str) -> Result<Rows> {
+    let mut totals = IndexMap::new();
+    for line in data.lines() {
+        let field = |key: &str| line.split_whitespace().find_map(|s| s.strip_prefix(key));
+        if field("JobState=") != Some("RUNNING") {
+            continue;
+        }
+        let user = field("UserId=")
+            .context("missing user")?
+            .split('(')
+            .next()
+            .unwrap();
+        let tres = field("AllocTRES=")
+            .or_else(|| field("TRES="))
+            .context("missing allocation")?;
+        let gpu = tres
+            .split(',')
+            .find_map(|s| s.strip_prefix("gres/gpu="))
+            .unwrap_or("0")
+            .parse::<u64>()?;
+        let cpu = field("NumCPUs=")
+            .context("missing CPU count")?
+            .parse::<u64>()?;
+        let (jobs, cpus, gpus) = totals.entry(user).or_insert((0, 0, 0));
+        *jobs += 1;
+        *cpus += cpu;
+        *gpus += gpu;
+    }
+    totals.sort_by(|a, x, b, y| y.2.cmp(&x.2).then(y.1.cmp(&x.1)).then(a.cmp(b)));
+    Ok(totals
+        .into_iter()
+        .map(|(user, (jobs, cpus, gpus))| Row::User {
+            user: user.into(),
+            jobs,
+            cpus,
+            gpus,
+        })
+        .collect())
+}
+
+fn workstation(data: &str, mem: u64, percent: u64, args: &Cli) -> Result<Rows> {
     let (devices, apps) = data
         .split_once("---apps---")
         .context("missing GPU process list")?;
@@ -85,6 +132,9 @@ fn workstation(data: &str, mem: u64, percent: u64, free: bool) -> Result<Rows> {
         let [id, uuid, name, used, total, util] = cols[..] else {
             bail!("unexpected nvidia-smi output")
         };
+        if !args.matches_model(name) {
+            continue;
+        }
         let state = if apps
             .lines()
             .any(|app| app.split(',').next().map(str::trim) == Some(uuid))
@@ -95,15 +145,19 @@ fn workstation(data: &str, mem: u64, percent: u64, free: bool) -> Result<Rows> {
         } else {
             "active"
         };
-        if !free || state == "idle?" {
-            rows.push(vec![
-                id.into(),
-                name.trim_start_matches("NVIDIA ").into(),
-                state.into(),
-                format!("{used}/{total}"),
-                format!("{util}%"),
-            ]);
+        if !(args.free || args.count.is_some()) || state == "idle?" {
+            rows.push(Row::Workstation {
+                id: id.into(),
+                model: name.trim_start_matches("NVIDIA ").into(),
+                state: state.into(),
+                used_mib: used.parse()?,
+                total_mib: total.parse()?,
+                util_pct: util.parse()?,
+            });
         }
+    }
+    if args.count.is_some_and(|n| rows.len() < n.get()) {
+        rows.clear()
     }
     Ok(rows)
 }
@@ -128,15 +182,14 @@ struct Node<'a> {
     used: &'a str,
 }
 #[derive(Default)]
-struct Group<'a> {
+struct Group {
     allocated: u64,
     total: u64,
-    models: IndexMap<&'a str, (u64, u64)>,
-    locations: Vec<String>,
+    models: IndexMap<String, Allocation>,
     flags: Vec<String>,
 }
 
-fn slurm(data: &str, exclude: &[String], detail: bool, free_only: bool) -> Result<Rows> {
+fn slurm(data: &str, exclude: &[String], args: &Cli) -> Result<Rows> {
     let mut nodes = IndexMap::new();
     for line in data.lines() {
         let fields: Vec<_> = line.split_whitespace().collect();
@@ -174,68 +227,63 @@ fn slurm(data: &str, exclude: &[String], detail: bool, free_only: bool) -> Resul
         let up = !node.up.is_empty();
         let ok = up && idle > 0 && matches!(node.state.trim_end_matches('-'), "mixed" | "idle");
         let parts = if up { node.up } else { node.parts };
-        let key = (parts.join(","), if detail { name } else { "" });
-        let group = groups.entry(key).or_insert_with(Group::default);
-        group.allocated += alloc;
-        group.total += total;
         let capacity = counts(node.gres)?;
         let busy = counts(node.used)?;
-        let mixed = capacity.len() > 1;
         if !capacity.is_empty() {
             ensure!(
                 !busy.is_empty() && busy.keys().all(|k| capacity.contains_key(k)),
                 "ambiguous GresUsed for {name}"
             );
         }
+        let mut matching = vec![];
         for (model, size) in capacity {
+            if !args.matches_model(model) {
+                continue;
+            }
             let free = size
                 .checked_sub(*busy.get(model).unwrap_or(&0))
                 .context("invalid GPU count")?;
-            let entry = group.models.entry(model).or_default();
-            entry.1 += size;
-            if ok && free > 0 {
-                entry.0 += free;
-                group.locations.push(if mixed {
-                    format!("{name}/{model}={free}")
-                } else {
-                    format!("{name}={free}")
-                });
+            matching.push((model, size, if ok { free } else { 0 }));
+        }
+        if args.gpu.is_some() && matching.is_empty() {
+            continue;
+        }
+        let available = matching.iter().map(|m| m.2).sum::<u64>();
+        if args.count.is_some_and(|n| available < n.get() as u64) {
+            continue;
+        }
+        let key = (parts.join(","), args.nodes.then(|| name.to_owned()));
+        let group = groups.entry(key).or_insert_with(Group::default);
+        group.allocated += alloc;
+        group.total += total;
+        for (model, size, free) in matching {
+            let entry = group.models.entry(model.to_owned()).or_default();
+            entry.total += size;
+            entry.free += free;
+            if free > 0 {
+                entry.by_node.insert(name.to_owned(), free);
             }
         }
         let state = if up { node.state } else { "partition down" };
-        if detail {
-            group.flags.push(format!("{name} {state}"))
+        if args.nodes {
+            group.flags.push(state.to_owned())
         } else if !ok && state != "allocated" {
             group.flags.push(format!("{name}({state})"))
         }
     }
     let mut rows = vec![];
-    for ((part, _), g) in groups {
-        if free_only && g.locations.is_empty() {
+    for ((partition, node), g) in groups {
+        if args.free && g.models.values().all(|a| a.free == 0) {
             continue;
         }
-        let models = g
-            .models
-            .iter()
-            .map(|(m, (f, t))| format!("{m} {f}/{t}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let mut notes = if detail { vec![] } else { g.locations };
-        notes.extend(g.flags);
-        rows.push(vec![
-            part,
-            if models.is_empty() {
-                "-".into()
-            } else {
-                models
-            },
-            format!("{}/{}", g.allocated, g.total),
-            if notes.is_empty() {
-                "-".into()
-            } else {
-                notes.join(" ")
-            },
-        ]);
+        rows.push(Row::Slurm {
+            partition,
+            node,
+            gpus: g.models,
+            cpu_allocated: g.allocated,
+            cpu_total: g.total,
+            flags: g.flags,
+        });
     }
     Ok(rows)
 }
@@ -248,14 +296,23 @@ mod tests {
     #[test]
     fn shared_nodes_count_once() {
         let input = format!("{NODE}\n{}", NODE.replace("batch", "shared"));
-        let rows = slurm(&input, &[], false, false).unwrap();
+        let rows = slurm(&input, &[], &Cli::default()).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(
-            rows[0],
+            rows[0].cells(),
             ["batch,shared", "a 1/3, b 2/2", "4/8", "n1/a=1 n1/b=2"]
         );
         assert_eq!(
-            slurm(&input, &["shared".into()], true, false).unwrap()[0][0],
+            slurm(
+                &input,
+                &["shared".into()],
+                &Cli {
+                    nodes: true,
+                    ..Default::default()
+                }
+            )
+            .unwrap()[0]
+                .cells()[0],
             "batch"
         );
     }
@@ -266,7 +323,18 @@ mod tests {
             NODE.replace("up", "down"),
             NODE.replace("4/4", "8/0"),
         ] {
-            assert!(slurm(&s, &[], false, true).unwrap().is_empty());
+            assert!(
+                slurm(
+                    &s,
+                    &[],
+                    &Cli {
+                        free: true,
+                        ..Default::default()
+                    }
+                )
+                .unwrap()
+                .is_empty()
+            );
         }
     }
     #[test]
@@ -275,20 +343,102 @@ mod tests {
             NODE.replace("gpu:a:2", "gpu:a:5"),
             "n1 p up mixed 1/1/0/2 gpu:2 (null)".into(),
         ] {
-            assert!(slurm(&line, &[], false, false).is_err());
+            assert!(slurm(&line, &[], &Cli::default()).is_err());
         }
     }
     #[test]
     fn untyped_gpu() {
-        let rows = slurm("n1 p* up idle 0/8/0/8 gpu:2 gpu:0", &[], true, false).unwrap();
-        assert_eq!(rows[0], ["p", "gpu 2/2", "0/8", "n1 idle"]);
+        let rows = slurm(
+            "n1 p* up idle 0/8/0/8 gpu:2 gpu:0",
+            &[],
+            &Cli {
+                nodes: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rows[0].cells(), ["p", "gpu 2/2", "0/8", "n1 idle"]);
     }
     #[test]
     fn idle_thresholds_and_processes() {
         let data = "0, A, RTX, 1, 24000, 0\n1, B, RTX, 100, 24000, 3\n---apps---\nA, 345";
-        assert_eq!(workstation(data, 100, 10, false).unwrap()[0][2], "compute");
-        assert!(workstation(data, 100, 10, true).unwrap().is_empty());
-        assert!(workstation(data, 101, 3, true).unwrap().is_empty());
-        assert_eq!(workstation(data, 101, 4, true).unwrap()[0][0], "1");
+        assert_eq!(
+            workstation(data, 100, 10, &Cli::default()).unwrap()[0].cells()[2],
+            "compute"
+        );
+        assert!(
+            workstation(
+                data,
+                100,
+                10,
+                &Cli {
+                    free: true,
+                    ..Default::default()
+                }
+            )
+            .unwrap()
+            .is_empty()
+        );
+        assert!(
+            workstation(
+                data,
+                101,
+                3,
+                &Cli {
+                    free: true,
+                    ..Default::default()
+                }
+            )
+            .unwrap()
+            .is_empty()
+        );
+        assert_eq!(
+            workstation(
+                data,
+                101,
+                4,
+                &Cli {
+                    free: true,
+                    ..Default::default()
+                }
+            )
+            .unwrap()[0]
+                .cells()[0],
+            "1"
+        );
+    }
+
+    #[test]
+    fn counts_matching_gpus_on_one_node() {
+        let data = format!("{NODE}\n{}", NODE.replace("n1", "n2"));
+        let mut args = Cli {
+            gpu: Some("A".into()),
+            count: std::num::NonZeroUsize::new(2),
+            ..Default::default()
+        };
+        assert!(slurm(&data, &[], &args).unwrap().is_empty());
+        args.gpu = Some("B".into());
+        let rows = slurm(&data, &[], &args).unwrap();
+        let json = serde_json::to_value(&rows[0]).unwrap();
+        assert_eq!(json["gpus"]["b"]["free"], 4);
+        assert_eq!(json["gpus"]["b"]["by_node"]["n1"], 2);
+        assert!(json["gpus"].get("a").is_none());
+    }
+    #[test]
+    fn user_totals_ignore_pending_and_typed_duplicates() {
+        let input =
+            "JobState=RUNNING UserId=demo(1) NumCPUs=4 AllocTRES=cpu=4,gres/gpu=2,gres/gpu:a=2
+JobState=PENDING UserId=demo(1) NumCPUs=8
+JobState=RUNNING UserId=demo(1) NumCPUs=2 TRES=cpu=2";
+        assert_eq!(users(input).unwrap()[0].cells(), ["demo", "2", "6", "2"]);
+    }
+    #[test]
+    fn workstation_requires_enough_idle_cards() {
+        let input = "0, A, RTX, 1, 24000, 0\n1, B, RTX, 1, 24000, 0\n---apps---\nA, 345";
+        let args = Cli {
+            count: std::num::NonZeroUsize::new(2),
+            ..Default::default()
+        };
+        assert!(workstation(input, 1024, 10, &args).unwrap().is_empty());
     }
 }

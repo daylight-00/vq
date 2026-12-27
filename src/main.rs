@@ -1,16 +1,17 @@
 mod config;
 mod query;
+mod row;
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use config::Kind;
 use rayon::prelude::*;
 use std::{
-    io::{self, Write},
+    io::{self, IsTerminal, Write},
     path::PathBuf,
     process::ExitCode,
 };
 
-#[derive(Parser)]
+#[derive(Parser, Default)]
 #[command(version, about)]
 struct Cli {
     /// Override VQ_CONFIG or the per-user config
@@ -20,11 +21,23 @@ struct Cli {
     #[arg(long, group = "mode", conflicts_with = "targets")]
     init: bool,
     /// Show individual Slurm nodes
-    #[arg(short, long, group = "mode")]
+    #[arg(short, long, conflicts_with = "mode")]
     nodes: bool,
     /// Show only rows with potentially free GPUs
-    #[arg(short, long, group = "mode")]
+    #[arg(short, long, conflicts_with = "mode")]
     free: bool,
+    /// Match a GPU model substring, ignoring case
+    #[arg(short, long, conflicts_with = "mode")]
+    gpu: Option<String>,
+    /// Require this many matching free GPUs on a single machine
+    #[arg(short, long, conflicts_with = "mode")]
+    count: Option<std::num::NonZeroUsize>,
+    /// Summarize running Slurm jobs by user
+    #[arg(short, long, group = "mode")]
+    users: bool,
+    /// Output structured data for each host
+    #[arg(long,conflicts_with_all=["submit","init"])]
+    json: bool,
     /// List my Slurm jobs
     #[arg(short, long, group = "mode")]
     jobs: bool,
@@ -38,7 +51,16 @@ struct Cli {
     targets: Vec<String>,
 }
 
-fn table(out: &mut impl Write, headers: &[&str], rows: query::Rows) -> io::Result<()> {
+impl Cli {
+    fn matches_model(&self, name: &str) -> bool {
+        self.gpu.as_ref().is_none_or(|needle| {
+            name.to_ascii_lowercase()
+                .contains(&needle.to_ascii_lowercase())
+        })
+    }
+}
+
+fn table(out: &mut impl Write, headers: &[&str], rows: Vec<Vec<String>>) -> io::Result<()> {
     if rows.is_empty() {
         return Ok(());
     }
@@ -49,14 +71,19 @@ fn table(out: &mut impl Write, headers: &[&str], rows: query::Rows) -> io::Resul
         }
     }
     let header = headers.iter().map(|&s| s.to_string()).collect();
-    for row in std::iter::once(header).chain(rows) {
+    let color = io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
+    for (i, row) in std::iter::once(header).chain(rows).enumerate() {
         let line = row
             .iter()
             .zip(&widths)
             .map(|(s, &w)| format!("{s:w$}"))
             .collect::<Vec<_>>()
             .join("  ");
-        writeln!(out, "{}", line.trim_end())?;
+        if color && i == 0 {
+            writeln!(out, "\x1b[1;36m{}\x1b[0m", line.trim_end())?
+        } else {
+            writeln!(out, "{}", line.trim_end())?;
+        }
     }
     Ok(())
 }
@@ -102,7 +129,7 @@ fn execute(mut args: Cli) -> Result<ExitCode> {
         let h = hosts
             .get(name)
             .with_context(|| format!("unknown host {name}"))?;
-        if !args.jobs || matches!(h.kind, Kind::Slurm { .. }) {
+        if !(args.jobs || args.users) || matches!(h.kind, Kind::Slurm { .. }) {
             selected.insert(name, h);
         }
     }
@@ -117,6 +144,29 @@ fn execute(mut args: Cli) -> Result<ExitCode> {
             .map(|(name, h)| query::query(name, h, &args))
             .collect::<Vec<_>>()
     });
+    let mut out = io::stdout().lock();
+    if args.json {
+        let mut data = IndexMap::new();
+        let mut errors = IndexMap::new();
+        for ((name, _), result) in selected.into_iter().zip(results) {
+            match result {
+                Ok(rows) => {
+                    data.insert(name, rows);
+                }
+                Err(e) => {
+                    errors.insert(name, format!("{e:#}"));
+                }
+            }
+        }
+        let success = errors.is_empty();
+        serde_json::to_writer(&mut out, &serde_json::json!({"hosts":data,"errors":errors}))?;
+        writeln!(out)?;
+        return Ok(if success {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        });
+    }
     let mut clusters = vec![];
     let mut stations = vec![];
     let mut status = ExitCode::SUCCESS;
@@ -126,19 +176,36 @@ fn execute(mut args: Cli) -> Result<ExitCode> {
                 eprintln!("{name}: {e:#}");
                 status = ExitCode::FAILURE
             }
-            Ok(rows) if matches!(h.kind, Kind::Slurm { .. }) => clusters.extend(rows),
-            Ok(rows) => stations.extend(rows),
+            Ok(rows) => {
+                let dest = if matches!(h.kind, Kind::Slurm { .. }) {
+                    &mut clusters
+                } else {
+                    &mut stations
+                };
+                for row in rows {
+                    let mut cells = row.cells();
+                    cells.insert(0, name.clone());
+                    dest.push(cells)
+                }
+            }
         }
     }
-    let mut out = io::stdout().lock();
     if clusters.is_empty() && stations.is_empty() && status == ExitCode::SUCCESS {
-        if args.jobs {
+        if args.jobs || args.users {
             writeln!(out, "No active jobs")?
-        } else if args.free {
-            writeln!(out, "No free GPUs detected")?
+        } else if args.free || args.count.is_some() {
+            writeln!(out, "No matching free GPUs detected")?
+        } else if args.gpu.is_some() {
+            writeln!(out, "No matching GPUs")?
         }
     }
-    if args.jobs {
+    if args.users {
+        table(
+            &mut out,
+            &["HOST", "USER", "JOBS", "CPUS", "GPUS"],
+            clusters,
+        )?;
+    } else if args.jobs {
         table(
             &mut out,
             &[
