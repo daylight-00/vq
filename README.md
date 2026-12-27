@@ -80,12 +80,14 @@ filter (`-c`) checks free cards on each machine before grouping. It can
 combine models unless you specify a model filter. Use `-n` for node names.
 Set `NO_COLOR=1` to disable colored headings in interactive terminals.
 
-The user summary uses `scontrol show job -o` and includes only running jobs
-visible to your account. GPU counts use the aggregate gres/gpu allocation.
+The user summary uses visible running and pending job records from
+`scontrol show job -o`. CPU and GPU usage count running records only.
+Array tasks can be grouped by Slurm. GPU counts use aggregate gres/gpu
+allocations to avoid double counting typed resources.
 
 With `--json`, stdout contains a single object with `hosts` and `errors`
 keyed by configured host name. Successful hosts map to arrays of records
-with kind slurm, workstation, job or user. Failed hosts map to messages
+with a kind field identifying the record type. Failed hosts map to messages
 in errors and the command exits with status 1. For example,
 
 ```sh
@@ -106,6 +108,61 @@ utilization strictly below the configured limits. Defaults are 1024 MiB and
 
 If one host fails, the others still report results. In text mode errors go to stderr and
 the command exits with status 1.
+
+## Identities, ownership and policy
+
+A cluster can have multiple monitored Slurm usernames. All queries use the
+configured SSH login and the data visible to that login. The users option
+does not switch credentials, change job submission or grant access.
+If omitted, the list defaults to the remote login. With legacy INI files,
+supply a space-separated list instead of a TOML array.
+
+```toml
+[lab]
+kind = "slurm"
+host = "lab-login"
+users = ["alice", "researcher"]
+storage_path = "/shared"
+```
+
+```sh
+vq --mine                   # running and pending counts per identity
+vq -j lab                   # jobs for both users, including account and QoS
+vq -j lab --identity alice  # one configured identity
+vq -a                       # GPU ownership summary across Slurm hosts
+vq -q lab                   # add running GPU counts by QoS
+vq -q lab --mine            # restrict the QoS breakdown to monitored users
+vq --limits lab             # accounting limits and current usage
+vq --health                 # live health checks, including workstations
+```
+
+**Ownership.** MINE counts GPUs in visible running jobs of the selected
+users. OTHER shows remaining running allocations when the counts agree
+with sinfo. A question mark or JSON null means that snapshots disagree
+or some allocations are invisible. BLOCKED counts unallocated GPUs on
+nodes ineligible under vq's state and CPU checks. Each physical node is
+counted once. Overlapping partitions are grouped to avoid assigning an
+entire job to multiple pools. Mixed GPU types share one ownership count.
+The QoS breakdown reports allocations only and does not predict preemption.
+
+**Limits.** This view requires read access to sacctmgr and scontrol. It
+shows user associations (assoc), job QoS (qos) and partition QoS (part-qos)
+separately. A star marks the default association QoS. RUN/MAX counts running
+job records against the configured maximum. SUBMIT MAX includes pending jobs.
+GPU and LICENSES USED reflect the user's running jobs in that scope.
+Association group limits, QoS per-user limits, group limits and per-job
+limits use Slurm's own resource names. Group limits may include other users.
+A dash means no value was reported for that field. These overlapping rows
+must not be added together. Inherited policy, reservations, partition
+access and scheduler priority can further restrict submissions.
+
+**Health.** Checks use the configured login, GNU timeout and grep on the
+target. Slurm hosts run scontrol ping. Workstations run nvidia-smi -L.
+Optional storage_path checks whether an absolute directory is visible
+without writing to it. LAST OK gives the age of the most recent successful
+health check saved on the client. Health checks bypass result caching and
+direct fallback. A failed check produces a DEGRADED row and exit status 1.
+These checks run only when requested.
 
 ## Performance and freshness
 

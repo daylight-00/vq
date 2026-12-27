@@ -15,3 +15,5 @@ idle_util_pct = 10
 # kind = "slurm"
 # host = "my-login"
 # exclude = ["maintenance", "debug"]
+# users = ["alice", "researcher"]
+# storage_path = "/shared"
