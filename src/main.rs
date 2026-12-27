@@ -1,4 +1,5 @@
 mod config;
+mod display;
 mod fallback;
 mod health;
 mod nvml;
@@ -22,6 +23,15 @@ use std::{
 #[derive(Parser, Default)]
 #[command(version, about)]
 struct Cli {
+    /// Use the terminal layout even when piping output
+    #[arg(long,conflicts_with_all=["plain","json","init","submit"])]
+    pretty: bool,
+    /// Use plain tables without terminal styling
+    #[arg(long,conflicts_with_all=["json","init","submit"])]
+    plain: bool,
+    /// Set terminal layout width (implies --pretty)
+    #[arg(long, value_parser=clap::value_parser!(u16).range(32..=512),conflicts_with_all=["plain","json","init","submit"])]
+    width: Option<u16>,
     /// Show GPU capacity and ownership per partition
     #[arg(short, long, group = "mode")]
     all: bool,
@@ -102,6 +112,14 @@ struct Cli {
 }
 
 impl Cli {
+    fn visual(&self) -> bool {
+        self.pretty
+            || self.width.is_some()
+            || (!self.plain
+                && !self.json
+                && io::stdout().is_terminal()
+                && std::env::var("TERM").as_deref() != Ok("dumb"))
+    }
     fn matches_model(&self, name: &str) -> bool {
         self.gpu.as_ref().is_none_or(|needle| {
             needle.is_empty()
@@ -124,18 +142,14 @@ fn table(out: &mut impl Write, headers: &[&str], rows: Vec<Vec<String>>) -> io::
         }
     }
     let header = headers.iter().map(|&s| s.to_string()).collect();
-    let color = io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
+
     let mut line = String::new();
-    for (i, row) in std::iter::once(header).chain(rows).enumerate() {
+    for row in std::iter::once(header).chain(rows) {
         line.clear();
         for (s, &w) in row.iter().zip(&widths) {
             write!(line, "{s:w$}  ").expect("formatting into a string");
         }
-        if color && i == 0 {
-            writeln!(out, "\x1b[1;36m{}\x1b[0m", line.trim_end())?
-        } else {
-            writeln!(out, "{}", line.trim_end())?;
-        }
+        writeln!(out, "{}", line.trim_end())?;
     }
     Ok(())
 }
@@ -310,6 +324,17 @@ fn render(
             },
         )?;
         writeln!(out)?;
+        return Ok(());
+    }
+    if args.visual() {
+        let mut screen = display::Screen::new(args);
+        for ((name, _), result) in selected.into_iter().zip(results) {
+            match result {
+                Ok(rows) => screen.host(name, &rows, args),
+                Err(e) => eprintln!("{name}: {e:#}"),
+            }
+        }
+        out.write_all(screen.output.as_bytes())?;
         return Ok(());
     }
     if args.last_known {

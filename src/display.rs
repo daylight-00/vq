@@ -1,0 +1,751 @@
+//! Static terminal views. The line-oriented and JSON renderers remain independent.
+use crate::{Cli, row::Row};
+use std::{
+    collections::BTreeSet,
+    io::{self, IsTerminal},
+};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+const HEAD: &str = "1;36";
+const GOOD: &str = "1;32";
+const WARN: &str = "1;33";
+const DIM: &str = "2";
+const BAD: &str = "1;31";
+const MINE: &str = "1;35";
+
+pub struct Screen {
+    pub output: String,
+    width: usize,
+    color: bool,
+}
+
+fn clean(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+fn split(text: &str, width: usize) -> Vec<&str> {
+    let mut lines = vec![];
+    let (mut start, mut n) = (0, 0);
+    for (pos, c) in text.char_indices() {
+        let size = c.width().unwrap_or(0);
+        if n + size > width && pos > start {
+            let chunk = &text[start..pos];
+            let boundary = chunk
+                .rfind([' ', ','])
+                .map(|i| i + 1)
+                .filter(|&i| !chunk[..i].trim().is_empty())
+                .unwrap_or(chunk.len());
+            lines.push(chunk[..boundary].trim_end());
+            start += boundary;
+            n = text[start..pos].width();
+            if n + size > width {
+                lines.push(&text[start..pos]);
+                start = pos;
+                n = 0;
+            }
+        }
+        n += size;
+    }
+    lines.push(&text[start..]);
+    lines
+}
+fn meter(used: u64, total: u64, blocked: u64, len: usize) -> String {
+    if total == 0 {
+        return String::new();
+    }
+    let scale = |n: u64| ((n.min(total) as f64 / total as f64) * len as f64).round() as usize;
+    let busy = scale(used);
+    let end = scale(used + blocked);
+    format!(
+        "{}{}{}",
+        "━".repeat(busy),
+        "×".repeat(end - busy),
+        "·".repeat(len - end)
+    )
+}
+
+impl Screen {
+    pub fn new(args: &Cli) -> Self {
+        let width = args
+            .width
+            .or_else(|| terminal_size::terminal_size().map(|(w, _)| w.0))
+            .or_else(|| std::env::var("COLUMNS").ok()?.parse().ok())
+            .unwrap_or(100);
+        Self {
+            output: String::new(),
+            width: usize::from(width.clamp(16, 512)),
+            color: io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none(),
+        }
+    }
+    fn paint(&mut self, s: &str, style: &str) {
+        if self.color && !style.is_empty() {
+            self.output.push_str("\x1b[");
+            self.output.push_str(style);
+            self.output.push('m');
+            self.output.push_str(s);
+            self.output.push_str("\x1b[0m");
+        } else {
+            self.output.push_str(s)
+        }
+    }
+    fn line(&mut self, s: &str, style: &str) {
+        for l in split(&clean(s), self.width) {
+            self.paint(l, style);
+            self.output.push('\n')
+        }
+    }
+    fn title(&mut self, name: &str, summary: &str) {
+        if !self.output.is_empty() {
+            self.output.push('\n')
+        }
+        let title = format!("▎{name}  {summary}");
+        let fill = self.width.saturating_sub(title.width() + 2);
+        self.line(format!("{title}  {}", "─".repeat(fill)).trim_end(), HEAD);
+    }
+
+    // Keep exact values. Wrap the widest fields first and use labelled lines
+    // when even the headings would overflow the available columns.
+    fn grid(&mut self, headers: &[&str], mut rows: Vec<Vec<String>>) {
+        if rows.is_empty() {
+            return;
+        }
+        let safe_headers: Vec<_> = headers.iter().map(|h| clean(h)).collect();
+        let headers: Vec<_> = safe_headers.iter().map(String::as_str).collect();
+        let mut widths: Vec<_> = headers.iter().map(|h| h.width()).collect();
+        for row in &mut rows {
+            debug_assert_eq!(row.len(), headers.len());
+            for (v, w) in row.iter_mut().zip(&mut widths) {
+                *v = clean(v);
+                *w = (*w).max(v.width());
+            }
+        }
+        let gap = if self.width < 72 { 1 } else { 2 };
+        let space = self.width.saturating_sub((widths.len() - 1) * gap);
+        let min: Vec<_> = headers.iter().map(|h| h.width().max(3)).collect();
+        if min.iter().sum::<usize>() > space {
+            for row in rows {
+                let values = headers
+                    .iter()
+                    .zip(row)
+                    .filter(|(_, v)| !v.is_empty())
+                    .map(|(h, v)| format!("{h} {v}"))
+                    .collect::<Vec<_>>()
+                    .join("  ·  ");
+                self.line(&values, "");
+                self.line(&"╌".repeat(self.width), DIM)
+            }
+            return;
+        }
+        while widths.iter().sum::<usize>() > space {
+            let Some(i) = (0..widths.len())
+                .filter(|&i| widths[i] > min[i])
+                .max_by_key(|&i| widths[i])
+            else {
+                break;
+            };
+            widths[i] -= 1;
+        }
+        let head = headers.iter().map(|s| s.to_string()).collect();
+        for (i, row) in std::iter::once(head).chain(rows).enumerate() {
+            let parts: Vec<_> = row.iter().zip(&widths).map(|(v, w)| split(v, *w)).collect();
+            let mine = row[0].starts_with('★');
+            for n in 0..parts.iter().map(Vec::len).max().unwrap_or(0) {
+                for (j, lines) in parts.iter().enumerate() {
+                    let value = lines.get(n).copied().unwrap_or("");
+                    let key = headers[j];
+                    let right = (headers[0] == "USER" && j > 0)
+                        || matches!(
+                            key,
+                            "FREE"
+                                | "CPU"
+                                | "GPU"
+                                | "USED"
+                                | "TOTAL"
+                                | "MINE"
+                                | "OTHER"
+                                | "OFF"
+                                | "RUN"
+                                | "PD"
+                                | "UTIL"
+                                | "VRAM MiB"
+                                | "ID"
+                                | "TIME"
+                                | "PRIO"
+                        );
+                    if j > 0 {
+                        self.output.push_str(&" ".repeat(gap))
+                    }
+                    let pad = widths[j].saturating_sub(value.width());
+                    if right {
+                        self.output.push_str(&" ".repeat(pad))
+                    }
+                    let style = if i == 0 {
+                        DIM
+                    } else if row[0] == "Total" {
+                        HEAD
+                    } else if mine || (key == "MINE" && value != "0") {
+                        MINE
+                    } else if matches!(
+                        value,
+                        "FAILED" | "DEGRADED" | "UNKNOWN" | "down" | "draining" | "drained"
+                    ) {
+                        BAD
+                    } else if value.contains("drain")
+                        || value.contains("STALE")
+                        || value.contains('×') && key == "LOAD"
+                    {
+                        WARN
+                    } else if matches!(value, "idle?" | "OK" | "R")
+                        || (key == "FREE" && value != "0" && value != "-")
+                    {
+                        GOOD
+                    } else if matches!(value, "PD" | "compute") || (key == "OFF" && value != "0") {
+                        WARN
+                    } else if value == "·" || value == "-" || value == "0" {
+                        DIM
+                    } else if key == "LOAD" || key == "GPU USE" {
+                        HEAD
+                    } else {
+                        ""
+                    };
+                    self.paint(value, style);
+                    if !right && j + 1 < widths.len() {
+                        self.output.push_str(&" ".repeat(pad))
+                    }
+                }
+                self.output.push('\n');
+            }
+        }
+    }
+    pub fn host(&mut self, name: &str, rows: &[Row], args: &Cli) {
+        let Some(first) = rows.first() else {
+            self.title(
+                name,
+                if args.jobs {
+                    "No active jobs"
+                } else {
+                    "No matches"
+                },
+            );
+            return;
+        };
+        match first {
+            Row::Slurm { .. } => self.slurm(name, rows, args),
+            Row::Ownership { .. } => self.ownership(name, rows, args.qos),
+            Row::User { .. } => self.users(name, rows),
+            Row::Job { .. } => self.jobs(name, rows),
+            Row::Workstation { .. } => self.devices(name, rows, false),
+            Row::Observation { .. } => {
+                self.title(name, "Live telemetry · Slurm allocation unknown");
+                for row in rows {
+                    if let Row::Observation {
+                        node,
+                        devices,
+                        error,
+                        ..
+                    } = row
+                    {
+                        if let Some(e) = error {
+                            self.line(&format!("{node}  UNKNOWN  {e}"), BAD)
+                        } else if devices.is_empty() {
+                            self.line(&format!("{node}  No matches"), DIM)
+                        } else {
+                            self.devices(node, devices, true)
+                        }
+                    }
+                }
+            }
+            Row::Health { .. } => {
+                let cells = first.cells();
+                self.line(
+                    &format!(
+                        "▎{name}  {}   {}   Slurm {}   GPU {}   storage {}   last OK {}",
+                        cells[5], cells[0], cells[1], cells[2], cells[3], cells[4]
+                    ),
+                    if cells[5] == "OK" { GOOD } else { BAD },
+                );
+            }
+            Row::Limit { .. } => {
+                self.title(name, "Limits  ·  * default QoS");
+                let mut last = String::new();
+                for row in rows {
+                    let c = row.cells();
+                    if c[0] != last {
+                        self.line(&format!("  {}", c[0]), MINE);
+                        last = c[0].clone()
+                    }
+                    let mut s = format!("  {:<8} {:<10} GPU {}  Run {}", c[1], c[2], c[4], c[5]);
+                    for (i, key) in [
+                        (3, "Partition"),
+                        (6, "Submit"),
+                        (7, "Used"),
+                        (8, "Resources"),
+                        (9, "Per job"),
+                        (10, "QoS"),
+                    ] {
+                        if c[i] != "-" {
+                            s.push_str(&format!("  ·  {key} {}", c[i]))
+                        }
+                    }
+                    self.line(&s, "");
+                }
+            }
+        }
+    }
+    fn slurm(&mut self, name: &str, rows: &[Row], args: &Cli) {
+        let (mut busy, mut total, mut free, mut cpu, mut cores) = (0, 0, 0, 0, 0);
+        let wide = self.width >= 90;
+        let mut body = vec![];
+        let mut prev = "";
+        for (i, row) in rows.iter().enumerate() {
+            let Row::Slurm {
+                partition,
+                node,
+                gpus,
+                cpu_allocated,
+                cpu_total,
+                flags,
+            } = row
+            else {
+                continue;
+            };
+            cpu += cpu_allocated;
+            cores += cpu_total;
+            let mut label = partition.clone();
+            if let Some(n) = node {
+                let branch = if matches!(rows.get(i+1),Some(Row::Slurm{partition:p,..}) if p==partition)
+                {
+                    "├"
+                } else {
+                    "└"
+                };
+                let p = if partition == prev && self.width >= 48 {
+                    ""
+                } else {
+                    partition
+                };
+                label = format!("{p:<9} {branch}─ {n}");
+                prev = partition;
+            }
+            let mut add = |model: &str, used: u64, size: u64, avail: u64, note: String| {
+                busy += used;
+                total += size;
+                free += avail;
+                let mut cells = vec![std::mem::take(&mut label), model.to_owned()];
+                let first = !cells[0].is_empty();
+                if !first && self.width < 48 {
+                    cells[0] = if let Some(n) = node {
+                        format!("{partition}/{n}")
+                    } else {
+                        partition.clone()
+                    };
+                }
+                if self.width >= 68 {
+                    cells.push(meter(
+                        used,
+                        size,
+                        size - used - avail,
+                        if wide { 10 } else { 6 },
+                    ))
+                }
+                cells.push(if size == 0 {
+                    "-".into()
+                } else {
+                    format!("{used}/{size}")
+                });
+                cells.push(if size == 0 {
+                    "-".into()
+                } else {
+                    avail.to_string()
+                });
+                if self.width >= 60 {
+                    cells.push(if first {
+                        format!("{cpu_allocated}/{cpu_total}")
+                    } else {
+                        String::new()
+                    })
+                }
+                if wide {
+                    cells.push(if first {
+                        meter(*cpu_allocated, *cpu_total, 0, 8)
+                    } else {
+                        String::new()
+                    })
+                }
+                cells.push(note);
+                body.push(cells)
+            };
+            if gpus.is_empty() {
+                add("-", 0, 0, 0, flags.join(" "))
+            }
+            for (model, a) in gpus {
+                let mut notes = flags.clone();
+                if node.is_none() {
+                    notes.extend(a.by_node.iter().map(|(n, k)| format!("{n}×{k}")))
+                }
+                add(model, a.allocated, a.total, a.free, notes.join(" "));
+            }
+        }
+        let blocked = total - busy - free;
+        let scope = if args.last_known {
+            "STALE · "
+        } else if args.free || args.gpu.is_some() || args.count.is_some() {
+            "Filtered · "
+        } else {
+            ""
+        };
+        let mut summary = format!(
+            "{scope}GPU {busy}/{total}  {}  {free} free",
+            meter(busy, total, blocked, 12)
+        );
+        if self.width < 60 {
+            summary = format!("{scope}GPU {busy}/{total}  {free} free");
+        }
+        if blocked > 0 {
+            summary.push_str(&format!("  {blocked} blocked"))
+        }
+        if self.width >= 90 {
+            summary.push_str(&format!("   CPU {cpu}/{cores}"))
+        }
+        self.title(name, &summary);
+        let mut headers = vec![
+            if args.nodes {
+                "PARTITION / NODE"
+            } else {
+                "PARTITION"
+            },
+            "MODEL",
+        ];
+        if self.width >= 68 {
+            headers.push("LOAD")
+        }
+        headers.extend(["USED", "FREE"]);
+        if self.width >= 60 {
+            headers.push("CPU")
+        }
+        if wide {
+            headers.push("CPU USE")
+        }
+        headers.push(if args.nodes {
+            "STATE"
+        } else {
+            "FREE ON / FLAGS"
+        });
+        self.grid(&headers, body)
+    }
+
+    fn ownership(&mut self, name: &str, rows: &[Row], qos: bool) {
+        let mut body = vec![];
+        let (mut owned, mut available, mut off) = (0, 0, 0);
+        for row in rows {
+            let Row::Ownership {
+                mine,
+                free,
+                blocked,
+                ..
+            } = row
+            else {
+                continue;
+            };
+            owned += mine;
+            available += free;
+            off += blocked;
+            let mut cells = row.cells();
+            if !qos {
+                cells.pop();
+            }
+            body.push(cells);
+        }
+        self.title(
+            name,
+            &format!("{owned} mine   {available} free   {off} blocked"),
+        );
+        let mut headers = vec![
+            "PARTITION",
+            "MODEL",
+            "FREE",
+            "MINE",
+            "OTHER",
+            "OFF",
+            "TOTAL",
+        ];
+        if qos {
+            headers.push("QOS · GPU")
+        }
+        self.grid(&headers, body)
+    }
+
+    fn users(&mut self, name: &str, rows: &[Row]) {
+        let mut nodes = BTreeSet::new();
+        let (mut busy, mut owned, mut pending) = (0, 0, 0);
+        for r in rows {
+            if let Row::User {
+                by_node,
+                gpus,
+                mine,
+                pending: p,
+                ..
+            } = r
+            {
+                nodes.extend(by_node.keys().map(String::as_str));
+                busy += gpus;
+                pending += p;
+                if *mine {
+                    owned += gpus
+                }
+            }
+        }
+        self.title(
+            name,
+            &format!("{busy} GPUs   {owned} mine   {pending} pending   ★ yours"),
+        );
+        let nodes: Vec<_> = nodes.into_iter().collect();
+        let col = nodes
+            .iter()
+            .map(|n| n.width() + 2)
+            .max()
+            .unwrap_or(6)
+            .max(5);
+        let gap = if self.width < 72 { 1 } else { 2 };
+        let mut base = [5, 3, 2, 3, 3];
+        let mut sums = [0u64; 4];
+        for r in rows {
+            if let Row::User {
+                user,
+                mine,
+                jobs,
+                pending,
+                cpus,
+                gpus,
+                ..
+            } = r
+            {
+                base[0] = base[0].max(user.width() + if *mine { 2 } else { 0 });
+                for (s, v) in sums.iter_mut().zip([jobs, pending, cpus, gpus]) {
+                    *s += v;
+                }
+            }
+        }
+        for (w, n) in base[1..].iter_mut().zip(sums) {
+            *w = (*w).max(n.to_string().len());
+        }
+        let page_size = (self
+            .width
+            .saturating_sub(base.iter().sum::<usize>() + 4 * gap)
+            / (col - 2 + gap))
+            .max(1);
+        let pages = nodes.len().div_ceil(page_size).max(1);
+        for i in 0..pages {
+            let page = &nodes[i * page_size..nodes.len().min((i + 1) * page_size)];
+            if pages > 1 {
+                self.line(&format!("  GPU by node  {}/{}", i + 1, pages), DIM)
+            }
+            let mut headers = vec!["USER", "RUN", "PD", "CPU", "GPU"];
+            headers.extend(page);
+            let mut body = vec![];
+            let mut totals = vec![0; page.len()];
+            for r in rows {
+                let Row::User { by_node, mine, .. } = r else {
+                    continue;
+                };
+                let mut cells = r.cells();
+                if *mine {
+                    cells[0].insert_str(0, "★ ")
+                }
+                for (sum, n) in totals.iter_mut().zip(page) {
+                    *sum += by_node.get(*n).copied().unwrap_or(0);
+                    cells.push(by_node.get(*n).map_or("·".into(), u64::to_string));
+                }
+                body.push(cells)
+            }
+            let mut total = vec!["Total".to_owned()];
+            total.extend(sums.into_iter().chain(totals).map(|n| n.to_string()));
+            body.push(total);
+            self.grid(&headers, body)
+        }
+    }
+
+    fn jobs(&mut self, name: &str, rows: &[Row]) {
+        self.title(
+            name,
+            &format!(
+                "{} {}",
+                rows.len(),
+                if rows.len() == 1 { "job" } else { "jobs" }
+            ),
+        );
+        for (label, states, style) in [
+            ("Running", "R", GOOD),
+            ("Pending", "PD", WARN),
+            ("Other", "", DIM),
+        ] {
+            let mut body = vec![];
+            for row in rows {
+                let Row::Job { state, details, .. } = row else {
+                    continue;
+                };
+                if state != states && !(states.is_empty() && state != "R" && state != "PD") {
+                    continue;
+                }
+                let c = row.cells();
+                let indices = if self.width >= 108 {
+                    vec![3, 8, 0, 1, 4, 2, 5, 6, 7]
+                } else {
+                    vec![3, 8, 0, 4, 2, 5, 6, 7]
+                };
+                let mut cells: Vec<_> = indices.iter().map(|&j| c[j].clone()).collect();
+                if self.width >= 100 {
+                    cells.extend_from_slice(details);
+                }
+                body.push(cells);
+            }
+            if body.is_empty() {
+                continue;
+            }
+            self.line(&format!("  {label}  ·  {}", body.len()), style);
+            let mut headers = vec![
+                "JOBID",
+                "NAME",
+                "USER",
+                "PART",
+                "QOS",
+                "ST",
+                "TIME",
+                "NODE / REASON",
+            ];
+            if self.width >= 108 {
+                headers.insert(3, "ACCOUNT")
+            }
+            if self.width >= 100 {
+                headers.extend(["CPU", "GRES", "PRIO"])
+            }
+            self.grid(&headers, body)
+        }
+    }
+
+    fn devices(&mut self, name: &str, rows: &[Row], nested: bool) {
+        let idle = rows
+            .iter()
+            .filter(|r| matches!(r,Row::Workstation{state,..} if state=="idle?"))
+            .count();
+        let summary = format!("{idle}/{} possibly idle", rows.len());
+        if nested {
+            self.line(&format!("  {name}   {summary}"), HEAD)
+        } else {
+            self.title(name, &summary)
+        }
+        let mut headers = vec!["ID", "MODEL", "STATE", "VRAM MiB"];
+        if self.width >= 76 {
+            headers.push("VRAM USE")
+        }
+        headers.push("UTIL");
+        if self.width >= 62 {
+            headers.push("GPU USE")
+        }
+        let mut body = vec![];
+        for r in rows {
+            let Row::Workstation {
+                used_mib,
+                total_mib,
+                util_pct,
+                ..
+            } = r
+            else {
+                continue;
+            };
+            let mut cells = r.cells();
+            if self.width >= 76 {
+                cells.insert(4, meter(*used_mib, *total_mib, 0, 10))
+            }
+            if self.width >= 62 {
+                cells.push(meter(*util_pct, 100, 0, 10))
+            }
+            body.push(cells)
+        }
+        self.grid(&headers, body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy;
+    fn draw(args: &Cli, rows: &[Row]) -> String {
+        let mut screen = Screen::new(args);
+        screen.color = false;
+        screen.host("example", rows, args);
+        screen.output
+    }
+    #[test]
+    fn disjoint_capacity() {
+        assert_eq!(meter(2, 4, 1, 4), "━━×·");
+        assert_eq!(meter(0, 0, 0, 4), "");
+    }
+    #[test]
+    fn narrow_and_wide() {
+        for width in [32, 40, 48, 60, 68, 72, 80, 90, 100, 120, 160] {
+            let args = Cli {
+                width: Some(width),
+                nodes: true,
+                ..Default::default()
+            };
+            let rows = crate::query::slurm(
+                "node01 gpu up draining 8/0/0/8 gpu:accelerator:4 gpu:accelerator:2",
+                &[],
+                &args,
+            )
+            .unwrap();
+            let out = draw(&args, &rows);
+            assert!(
+                out.lines().all(|l| l.width() <= width as usize),
+                "{width}: {out}"
+            );
+            assert!(
+                out.split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .contains("2 blocked"),
+                "{out}"
+            );
+            assert!(!out.contains('\x1b'));
+        }
+    }
+    #[test]
+    fn matrix_marks_owners_and_counts_multi_node_jobs_once() {
+        let args = Cli {
+            users: true,
+            width: Some(100),
+            ..Default::default()
+        };
+        let data = "alice\nUserId=alice JobState=RUNNING NumCPUs=8 AllocTRES=gres/gpu=4 NodeList=n[1-2]\nUserId=bob JobState=RUNNING NumCPUs=2 AllocTRES=gres/gpu=1 NodeList=n3";
+        let rows = policy::parse(data, &[], &args).unwrap();
+        let out = draw(&args, &rows);
+        assert!(
+            out.contains("★ alice")
+                && out.contains("multi")
+                && out.contains("5 GPUs")
+                && out.contains("Total")
+        );
+        assert!(!serde_json::to_string(&rows).unwrap().contains("by_node"));
+    }
+    #[test]
+    fn job_details_are_visual_only() {
+        let args = Cli {
+            jobs: true,
+            width: Some(120),
+            ..Default::default()
+        };
+        let rows = policy::parse(
+            "alice\n4|gres/gpu:a:1|12345|alice|lab|high|10|batch|PD|0:00|(Resources)|계산|test",
+            &[],
+            &args,
+        )
+        .unwrap();
+        let out = draw(&args, &rows);
+        for token in ["Pending", "12345", "gpu:a:1", "계산|test"] {
+            assert!(out.contains(token));
+        }
+        assert!(!serde_json::to_string(&rows).unwrap().contains("details"));
+    }
+}

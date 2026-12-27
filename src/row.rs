@@ -70,6 +70,8 @@ pub enum Row {
         util_pct: u64,
     },
     Job {
+        #[serde(skip)]
+        details: [String; 3],
         user: String,
         account: String,
         qos: String,
@@ -81,6 +83,10 @@ pub enum Row {
         name: String,
     },
     User {
+        #[serde(skip)]
+        by_node: IndexMap<String, u64>,
+        #[serde(skip)]
+        mine: bool,
         user: String,
         jobs: u64,
         pending: u64,
@@ -240,6 +246,7 @@ impl Row {
                 elapsed,
                 node_or_reason,
                 name,
+                ..
             } => vec![
                 user.clone(),
                 account.clone(),
@@ -257,6 +264,7 @@ impl Row {
                 pending,
                 cpus,
                 gpus,
+                ..
             } => vec![
                 user.clone(),
                 jobs.to_string(),

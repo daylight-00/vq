@@ -246,3 +246,16 @@ fn identities_are_read_only() {
     );
     assert!(!f.0.path().join("calls").exists());
 }
+
+#[test]
+fn visual_layout_is_opt_in_for_pipes() {
+    let f = Fixture::new();
+    let auto = f.run(&["fast"]);
+    let plain = f.run(&["fast", "--plain"]);
+    assert_eq!(auto.stdout, plain.stdout);
+    let pretty = f.run(&["fast", "--width", "80"]);
+    let text = String::from_utf8(pretty.stdout).unwrap();
+    assert!(text.contains("GPU 1/2") && text.contains("node×1"));
+    assert!(!text.contains('\x1b'));
+    assert!(!f.run(&["fast", "--pretty", "--json"]).status.success());
+}

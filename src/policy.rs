@@ -30,10 +30,18 @@ pub fn command(users: &[String], args: &Cli) -> String {
     };
     let mut cmd = format!("set -e\nowners={owners}\necho \"$owners\"\n");
     if args.jobs {
-        cmd.push_str(JOBS);
+        if args.visual() {
+            cmd.push_str(&JOBS.replace("%u|", "%C|%b|%Q|%u|"))
+        } else {
+            cmd.push_str(JOBS)
+        }
         return cmd;
     }
-    cmd.push_str(USAGE);
+    if args.users && args.visual() {
+        cmd.push_str(&USAGE.replace("UserId|", "NodeList|UserId|"));
+    } else {
+        cmd.push_str(USAGE);
+    }
     if args.limits {
         cmd.push('\n');
         cmd.push_str(LIMITS);
@@ -54,6 +62,7 @@ struct Job<'a> {
     cpu: u64,
     gpu: u64,
     tres: &'a str,
+    node: &'a str,
 }
 fn field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     line.split_whitespace().find_map(|s| s.strip_prefix(key))
@@ -96,6 +105,7 @@ fn usage(input: &str) -> Result<Vec<Job<'_>>> {
             cpu,
             gpu,
             tres,
+            node: field(line, "NodeList=").unwrap_or("?"),
             account: field(line, "Account=").unwrap_or("-"),
             part: field(line, "Partition=").unwrap_or("-"),
             qos: field(line, "QOS=").unwrap_or("-"),
@@ -111,6 +121,19 @@ pub fn parse(data: &str, exclude: &[String], args: &Cli) -> Result<Rows> {
         return data
             .lines()
             .map(|line| {
+                let (details, line) = if args.visual() {
+                    let [cpu, gres, priority, rest] = fields(line.splitn(4, '|'))?;
+                    (
+                        [
+                            cpu.to_owned(),
+                            gres.trim_start_matches("gres/").to_owned(),
+                            priority.to_owned(),
+                        ],
+                        rest,
+                    )
+                } else {
+                    (Default::default(), line)
+                };
                 let [
                     user,
                     account,
@@ -124,6 +147,7 @@ pub fn parse(data: &str, exclude: &[String], args: &Cli) -> Result<Rows> {
                 ] = fields(line.splitn(9, '|'))?;
                 ensure!(owners.contains(&user), "unexpected job owner");
                 Ok(Row::Job {
+                    details,
                     user: user.into(),
                     account: account.into(),
                     qos: qos.into(),
@@ -147,6 +171,7 @@ pub fn parse(data: &str, exclude: &[String], args: &Cli) -> Result<Rows> {
         let (jobs, nodes) = data.split_once("@NODES\n").context("missing inventory")?;
         return ownership(&owners, &usage(jobs)?, slurm(nodes, exclude, args)?, args);
     }
+    let mut matrix: IndexMap<&str, IndexMap<String, u64>> = IndexMap::new();
     let mut totals = IndexMap::new();
     if args.mine {
         for &u in &owners {
@@ -165,12 +190,26 @@ pub fn parse(data: &str, exclude: &[String], args: &Cli) -> Result<Rows> {
         }
         *cpu += job.cpu;
         *gpu += job.gpu;
+        if args.visual() && job.gpu > 0 {
+            let node = if job.node.contains(['[', ',']) {
+                "multi"
+            } else {
+                job.node
+            };
+            *matrix
+                .entry(job.user)
+                .or_default()
+                .entry(node.into())
+                .or_default() += job.gpu;
+        }
     }
     totals.sort_by(|a, x, b, y| y.3.cmp(&x.3).then(y.2.cmp(&x.2)).then(a.cmp(b)));
     Ok(totals
         .into_iter()
         .map(|(u, (jobs, pending, cpus, gpus))| Row::User {
             user: u.into(),
+            by_node: matrix.swap_remove(u).unwrap_or_default(),
+            mine: owners.contains(&u),
             jobs,
             pending,
             cpus,
@@ -385,6 +424,7 @@ mod tests {
     fn job_names_preserve_separators() {
         let args = Cli {
             jobs: true,
+            plain: true,
             ..Default::default()
         };
         let rows = parse(
