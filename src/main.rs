@@ -1,10 +1,15 @@
 mod config;
+mod nvml;
 mod query;
 mod row;
+mod storage;
+mod transport;
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use config::Kind;
-use rayon::prelude::*;
+use futures_util::{StreamExt, stream};
+use std::fmt::Write as _;
+use std::time::Instant;
 use std::{
     io::{self, IsTerminal, Write},
     path::PathBuf,
@@ -14,6 +19,24 @@ use std::{
 #[derive(Parser, Default)]
 #[command(version, about)]
 struct Cli {
+    /// Print per-host and total wall time to stderr
+    #[arg(long,conflicts_with_all=["init","submit"])]
+    timing: bool,
+    /// Print each host as soon as its query finishes
+    #[arg(long,conflicts_with_all=["init","submit","json"])]
+    stream: bool,
+    /// Query deadline per host in seconds
+    #[arg(long,conflicts_with_all=["init","submit"])]
+    timeout: Option<std::num::NonZeroU32>,
+    /// Disable vq-managed SSH connection sharing
+    #[arg(long,conflicts_with_all=["init","submit"])]
+    no_mux: bool,
+    /// Reuse a snapshot for SECONDS (0 disables caching)
+    #[arg(long,value_name="SECONDS",conflicts_with_all=["init","submit"])]
+    cache_ttl: Option<u64>,
+    /// Bypass cached reads, still updating enabled caches
+    #[arg(long,conflicts_with_all=["init","submit"])]
+    refresh: bool,
     /// Override VQ_CONFIG or the per-user config
     #[arg(long)]
     config: Option<PathBuf>,
@@ -54,8 +77,11 @@ struct Cli {
 impl Cli {
     fn matches_model(&self, name: &str) -> bool {
         self.gpu.as_ref().is_none_or(|needle| {
-            name.to_ascii_lowercase()
-                .contains(&needle.to_ascii_lowercase())
+            needle.is_empty()
+                || name
+                    .as_bytes()
+                    .windows(needle.len())
+                    .any(|s| s.eq_ignore_ascii_case(needle.as_bytes()))
         })
     }
 }
@@ -72,13 +98,12 @@ fn table(out: &mut impl Write, headers: &[&str], rows: Vec<Vec<String>>) -> io::
     }
     let header = headers.iter().map(|&s| s.to_string()).collect();
     let color = io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
+    let mut line = String::new();
     for (i, row) in std::iter::once(header).chain(rows).enumerate() {
-        let line = row
-            .iter()
-            .zip(&widths)
-            .map(|(s, &w)| format!("{s:w$}"))
-            .collect::<Vec<_>>()
-            .join("  ");
+        line.clear();
+        for (s, &w) in row.iter().zip(&widths) {
+            write!(line, "{s:w$}  ").expect("formatting into a string");
+        }
         if color && i == 0 {
             writeln!(out, "\x1b[1;36m{}\x1b[0m", line.trim_end())?
         } else {
@@ -100,7 +125,8 @@ fn submit_command(dir: &str, args: &[String]) -> String {
     )
 }
 
-fn execute(mut args: Cli) -> Result<ExitCode> {
+async fn execute(mut args: Cli) -> Result<ExitCode> {
+    let start = Instant::now();
     let path = config::path(args.config.take())?;
     if args.init {
         config::init(&path).with_context(|| format!("cannot create {}", path.display()))?;
@@ -115,7 +141,8 @@ fn execute(mut args: Cli) -> Result<ExitCode> {
             "submission requires a Slurm host"
         );
         let command = submit_command(args.cwd.as_deref().context("missing --cwd")?, &args.targets);
-        let response = query::run(h.host.as_deref().unwrap_or(&name), &command, 60)
+        let response = transport::run(h.host.as_deref().unwrap_or(&name), h, &command, 60, false)
+            .await
             .context("check vq -j before retrying submission")?;
         print!("{response}");
         return Ok(ExitCode::SUCCESS);
@@ -135,15 +162,65 @@ fn execute(mut args: Cli) -> Result<ExitCode> {
     }
     ensure!(!selected.is_empty(), "no Slurm host selected");
     let selected = selected.into_iter().collect::<Vec<_>>();
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(selected.len().min(10))
-        .build()?;
-    let results = pool.install(|| {
+    let args = &args;
+    let mut pending = stream::iter(
         selected
-            .par_iter()
-            .map(|(name, h)| query::query(name, h, &args))
-            .collect::<Vec<_>>()
-    });
+            .iter()
+            .enumerate()
+            .map(|(i, &(name, h))| async move {
+                let start = Instant::now();
+                let result = query::query(name, h, args).await;
+                (i, name, h, result, start.elapsed())
+            }),
+    )
+    .buffer_unordered(10);
+    let mut done = Vec::with_capacity(selected.len());
+    let mut failed = false;
+    while let Some((i, name, h, result, elapsed)) = pending.next().await {
+        if args.timing {
+            let source = result.as_ref().map_or("error", |(_, s)| *s);
+            eprintln!(
+                "{name:<16} {:>8.1} ms  {source}",
+                elapsed.as_secs_f64() * 1000.0
+            );
+        }
+        failed |= result.is_err();
+        let rows = result.map(|(rows, _)| rows);
+        if args.stream {
+            if rows.as_ref().is_ok_and(Vec::is_empty) {
+                writeln!(io::stdout(), "{name}  (no matches)")?;
+            } else {
+                render(args, vec![(name, h)], vec![rows])?;
+            }
+            io::stdout().flush()?;
+        } else {
+            done.push((i, rows));
+        }
+    }
+    drop(pending);
+    if !args.stream {
+        done.sort_unstable_by_key(|v| v.0);
+        render(args, selected, done.into_iter().map(|v| v.1).collect())?;
+    }
+    if args.timing {
+        eprintln!(
+            "{:<16} {:>8.1} ms",
+            "total",
+            start.elapsed().as_secs_f64() * 1000.0
+        )
+    }
+    Ok(if failed {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    })
+}
+
+fn render(
+    args: &Cli,
+    selected: Vec<(&String, &config::Host)>,
+    results: Vec<Result<query::Rows>>,
+) -> Result<()> {
     let mut out = io::stdout().lock();
     if args.json {
         let mut data = IndexMap::new();
@@ -158,14 +235,20 @@ fn execute(mut args: Cli) -> Result<ExitCode> {
                 }
             }
         }
-        let success = errors.is_empty();
-        serde_json::to_writer(&mut out, &serde_json::json!({"hosts":data,"errors":errors}))?;
+        #[derive(serde::Serialize)]
+        struct Report<'a> {
+            hosts: IndexMap<&'a String, query::Rows>,
+            errors: IndexMap<&'a String, String>,
+        }
+        serde_json::to_writer(
+            &mut out,
+            &Report {
+                hosts: data,
+                errors,
+            },
+        )?;
         writeln!(out)?;
-        return Ok(if success {
-            ExitCode::SUCCESS
-        } else {
-            ExitCode::FAILURE
-        });
+        return Ok(());
     }
     let mut clusters = vec![];
     let mut stations = vec![];
@@ -245,12 +328,32 @@ fn execute(mut args: Cli) -> Result<ExitCode> {
             stations,
         )?;
     }
-    Ok(status)
+    Ok(())
 }
 
 use indexmap::IndexMap;
-fn main() -> Result<ExitCode> {
-    match execute(Cli::parse()) {
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<ExitCode> {
+    if std::env::args_os().len() == 2
+        && std::env::args_os()
+            .nth(1)
+            .is_some_and(|s| s == "--nvml-probe")
+    {
+        use std::os::unix::process::CommandExt;
+        match nvml::snapshot() {
+            Ok(data) => {
+                print!("NVML\n{data}");
+                return Ok(ExitCode::SUCCESS);
+            }
+            Err(_) => {
+                return Err(std::process::Command::new("sh")
+                    .args(["-c", query::GPU])
+                    .exec()
+                    .into());
+            }
+        }
+    }
+    match execute(Cli::parse()).await {
         Err(e)
             if e.downcast_ref::<io::Error>()
                 .is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe) =>

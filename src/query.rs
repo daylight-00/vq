@@ -3,61 +3,92 @@ use crate::{
     config::{Host, Kind},
     row::{Allocation, Row},
 };
-use anyhow::{Context, Result, bail, ensure};
+use crate::{storage, transport};
+use anyhow::{Context, Result, ensure};
 use indexmap::IndexMap;
-use std::process::{Command, Stdio};
 
-const SLURM: &str = "sinfo -Nh -O NodeList:64,Partition:64,Available:16,StateLong:32,CPUsState:32,Gres:512,GresUsed:1024";
+const SLURM: &str = "out=$(sinfo -Nh -O NodeList:64,Partition:64,Available:16,StateLong:32,CPUsState:32,Gres:512,GresUsed:1024) || exit $?; printf '%s\\n' \"$out\" | tr -s ' '";
+const USERS: &str = r#"out=$(scontrol show job -o) || exit $?
+printf '%s\n' "$out" | awk '/ JobState=RUNNING / {
+  for(i=1;i<=NF;i++) if($i~/^(UserId|JobState|NumCPUs|AllocTRES|TRES)=/) printf "%s ",$i
+  print ""
+}'"#;
 const JOBS: &str = r#"squeue -h -u "$(id -un)" -o '%i|%P|%t|%M|%R|%j'"#;
-const GPU:&str="set -e
+pub const GPU: &str = "set -e
 nvidia-smi --query-gpu=index,uuid,name,memory.used,memory.total,utilization.gpu --format=csv,noheader,nounits
 echo ---apps---
 nvidia-smi --query-compute-apps=gpu_uuid,pid --format=csv,noheader";
 
 pub type Rows = Vec<Row>;
-pub fn run(host: &str, command: &str, timeout: u32) -> Result<String> {
-    let mut cmd = Command::new("timeout");
-    cmd.args(["-k", "2", &timeout.to_string()]);
-    if host == "local" {
-        cmd.args(["sh", "-c", command]);
+pub async fn query(name: &str, h: &Host, args: &Cli) -> Result<(Rows, &'static str)> {
+    let host = h.host.as_deref().unwrap_or(name);
+    let command = match h.kind {
+        Kind::Slurm { .. } if args.users => USERS,
+        Kind::Slurm { .. } if args.jobs => JOBS,
+        Kind::Slurm { .. } => SLURM,
+        Kind::Workstation { .. } => GPU,
+    };
+    let ttl = args.cache_ttl.or(h.cache_ttl).unwrap_or(0);
+    let cache = if ttl > 0 {
+        storage::cache(host, command)
+            .map_err(|e| eprintln!("{name}: cache unavailable: {e}"))
+            .ok()
     } else {
-        cmd.args([
-            "ssh",
-            "-T",
-            "-oBatchMode=yes",
-            "-oConnectTimeout=6",
-            "--",
-            host,
-            command,
-        ]);
+        None
+    };
+    if let Some(path) = &cache
+        && !args.refresh
+        && let Some(data) = storage::load(path, ttl)
+        && let Ok(rows) = parse(&data, h, args)
+    {
+        return Ok((rows, "cache"));
     }
-    let out = cmd
-        .stdin(Stdio::null())
-        .output()
-        .context("could not run timeout")?;
-    if out.status.code() == Some(124) {
-        bail!("timed out after {timeout}s")
+    let timeout = args.timeout.or(h.timeout).map_or(15, |t| t.get());
+    let local_probe;
+    let probe = if host == "local" && command == GPU && h.nvml.unwrap_or(true) {
+        let exe = std::env::current_exe()?;
+        local_probe = format!(
+            "exec {} --nvml-probe",
+            shell_words::quote(exe.to_str().context("invalid executable path")?)
+        );
+        &local_probe
+    } else {
+        command
+    };
+    let data = transport::run(host, h, probe, timeout, !args.no_mux).await?;
+    let (source, data) = if let Some(raw) = data.strip_prefix("NVML\n") {
+        ("nvml", raw)
+    } else if host == "local" {
+        ("local", data.as_str())
+    } else {
+        ("ssh", data.as_str())
+    };
+    let rows = parse(data, h, args)?;
+    if let Some(path) = cache
+        && let Err(e) = storage::store(&path, data)
+    {
+        eprintln!("{name}: cache write failed: {e}")
     }
-    ensure!(
-        out.status.success(),
-        "{} {}",
-        out.status,
-        String::from_utf8_lossy(&out.stderr).trim()
-    );
-    Ok(String::from_utf8(out.stdout)?)
+    Ok((rows, source))
 }
 
-pub fn query(name: &str, h: &Host, args: &Cli) -> Result<Rows> {
-    let host = h.host.as_deref().unwrap_or(name);
+fn fields<'a, const N: usize>(mut values: impl Iterator<Item = &'a str>) -> Result<[&'a str; N]> {
+    let mut items = [""; N];
+    for slot in &mut items {
+        *slot = values.next().context("missing field")?
+    }
+    ensure!(values.next().is_none(), "extra field");
+    Ok(items)
+}
+
+fn parse(data: &str, h: &Host, args: &Cli) -> Result<Rows> {
     match &h.kind {
-        Kind::Slurm { .. } if args.users => users(&run(host, "scontrol show job -o", 15)?),
-        Kind::Slurm { .. } if args.jobs => run(host, JOBS, 15)?
+        Kind::Slurm { .. } if args.users => users(data),
+        Kind::Slurm { .. } if args.jobs => data
             .lines()
             .map(|line| {
-                let fields: Vec<_> = line.splitn(6, '|').collect();
-                let [id, partition, state, elapsed, node_or_reason, name] = fields[..] else {
-                    bail!("unexpected squeue output")
-                };
+                let [id, partition, state, elapsed, node_or_reason, name] =
+                    fields(line.splitn(6, '|')).context("unexpected squeue output")?;
                 Ok(Row::Job {
                     id: id.into(),
                     partition: partition.into(),
@@ -68,12 +99,12 @@ pub fn query(name: &str, h: &Host, args: &Cli) -> Result<Rows> {
                 })
             })
             .collect(),
-        Kind::Slurm { exclude } => slurm(&run(host, SLURM, 15)?, exclude, args),
+        Kind::Slurm { exclude } => slurm(data, exclude, args),
         Kind::Workstation {
             idle_memory_mib,
             idle_util_pct,
         } => workstation(
-            &run(host, GPU, 15)?,
+            data,
             idle_memory_mib.unwrap_or(1024),
             idle_util_pct.unwrap_or(10),
             args,
@@ -128,19 +159,19 @@ fn workstation(data: &str, mem: u64, percent: u64, args: &Cli) -> Result<Rows> {
     ensure!(!devices.trim().is_empty(), "no GPUs");
     let mut rows = vec![];
     for line in devices.lines() {
-        let cols: Vec<_> = line.split(',').map(str::trim).collect();
-        let [id, uuid, name, used, total, util] = cols[..] else {
-            bail!("unexpected nvidia-smi output")
-        };
+        let [id, uuid, name, used, total, util] =
+            fields(line.split(',').map(str::trim)).context("unexpected nvidia-smi output")?;
         if !args.matches_model(name) {
             continue;
         }
+        let used = used.parse::<u64>()?;
+        let util = util.parse::<u64>()?;
         let state = if apps
             .lines()
             .any(|app| app.split(',').next().map(str::trim) == Some(uuid))
         {
             "compute"
-        } else if used.parse::<u64>()? < mem && util.parse::<u64>()? < percent {
+        } else if used < mem && util < percent {
             "idle?"
         } else {
             "active"
@@ -150,9 +181,9 @@ fn workstation(data: &str, mem: u64, percent: u64, args: &Cli) -> Result<Rows> {
                 id: id.into(),
                 model: name.trim_start_matches("NVIDIA ").into(),
                 state: state.into(),
-                used_mib: used.parse()?,
+                used_mib: used,
                 total_mib: total.parse()?,
-                util_pct: util.parse()?,
+                util_pct: util,
             });
         }
     }
@@ -192,10 +223,8 @@ struct Group {
 fn slurm(data: &str, exclude: &[String], args: &Cli) -> Result<Rows> {
     let mut nodes = IndexMap::new();
     for line in data.lines() {
-        let fields: Vec<_> = line.split_whitespace().collect();
-        let [name, part, avail, state, cpus, gres, used] = fields[..] else {
-            bail!("unexpected sinfo output: {line}")
-        };
+        let [name, part, avail, state, cpus, gres, used] =
+            fields(line.split_whitespace()).context("unexpected sinfo output")?;
         let part = part.trim_end_matches('*');
         if exclude.iter().any(|p| p == part) {
             continue;
@@ -216,14 +245,12 @@ fn slurm(data: &str, exclude: &[String], args: &Cli) -> Result<Rows> {
     ensure!(!nodes.is_empty(), "no visible nodes");
     let mut groups = IndexMap::new();
     for (name, node) in nodes {
-        let cpu = node
-            .cpus
-            .split('/')
-            .map(str::parse::<u64>)
-            .collect::<Result<Vec<_>, _>>()?;
-        let [alloc, idle, _, total] = cpu[..] else {
-            bail!("invalid CPU stats for {name}")
-        };
+        let [alloc, idle, _, total] = fields(node.cpus.split('/')).context("invalid CPU stats")?;
+        let (alloc, idle, total) = (
+            alloc.parse::<u64>()?,
+            idle.parse::<u64>()?,
+            total.parse::<u64>()?,
+        );
         let up = !node.up.is_empty();
         let ok = up && idle > 0 && matches!(node.state.trim_end_matches('-'), "mixed" | "idle");
         let parts = if up { node.up } else { node.parts };

@@ -12,6 +12,11 @@ pub type Hosts = IndexMap<String, Host>;
 #[derive(Deserialize)]
 pub struct Host {
     pub host: Option<String>,
+    pub timeout: Option<std::num::NonZeroU32>,
+    pub ssh_multiplex: Option<bool>,
+    pub ssh_persist: Option<u32>,
+    pub cache_ttl: Option<u64>,
+    pub nvml: Option<bool>,
     #[serde(flatten)]
     pub kind: Kind,
 }
@@ -75,7 +80,7 @@ fn is_ini(path: &Path) -> bool {
 }
 
 fn legacy(input: &str) -> Result<Hosts> {
-    let mut hosts = Hosts::new();
+    let mut hosts = toml::Table::new();
     for (name, options) in &ini::Ini::load_from_str(input)? {
         let Some(name) = name else {
             ensure!(options.is_empty(), "missing section");
@@ -88,19 +93,44 @@ fn legacy(input: &str) -> Result<Hosts> {
                 "exclude" => {
                     toml::Value::Array(value.split_whitespace().map(toml::Value::from).collect())
                 }
-                "idle_memory_mib" | "idle_util_pct" => toml::Value::Integer(value.parse()?),
+                "ssh_multiplex" | "nvml" => toml::Value::Boolean(value.parse()?),
+                "timeout" | "ssh_persist" | "cache_ttl" | "idle_memory_mib" | "idle_util_pct" => {
+                    toml::Value::Integer(value.parse()?)
+                }
                 _ => toml::Value::from(value),
             };
             ensure!(table.insert(key, v).is_none(), "duplicate key in {name}");
         }
         ensure!(
             hosts
-                .insert(name.to_owned(), toml::Value::Table(table).try_into()?)
+                .insert(name.to_owned(), toml::Value::Table(table))
                 .is_none(),
             "duplicate host {name}"
         );
     }
-    Ok(hosts)
+    parse(hosts)
+}
+
+fn parse(mut table: toml::Table) -> Result<Hosts> {
+    if let Some(defaults) = table.remove("defaults") {
+        let defaults = defaults.as_table().context("expected [defaults]")?;
+        for (key, value) in defaults {
+            ensure!(
+                matches!(
+                    key.as_str(),
+                    "timeout" | "ssh_multiplex" | "ssh_persist" | "cache_ttl" | "nvml"
+                ),
+                "unknown default {key}"
+            );
+            for (_, host) in table.iter_mut() {
+                host.as_table_mut()
+                    .context("invalid host")?
+                    .entry(key.clone())
+                    .or_insert_with(|| value.clone());
+            }
+        }
+    }
+    Ok(toml::Value::Table(table).try_into()?)
 }
 
 pub fn read(path: &Path) -> Result<Hosts> {
@@ -109,7 +139,7 @@ pub fn read(path: &Path) -> Result<Hosts> {
     let hosts = if is_ini(path) {
         legacy(&input)?
     } else {
-        toml::from_str(&input)?
+        parse(toml::from_str(&input)?)?
     };
     ensure!(!hosts.is_empty(), "empty config");
     for (name, h) in &hosts {

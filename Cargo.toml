@@ -7,12 +7,15 @@ description = "Query Slurm clusters and NVIDIA workstations over SSH"
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
+futures-util = "0.3.34"
 indexmap = { version = "2", features = ["serde"] }
-rayon = "1"
+nvml-wrapper = "0.13.0"
 rust-ini = "0.21"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 shell-words = "1"
+tempfile = "3.27.0"
+tokio = { version = "1.55.0", features = ["rt", "process", "macros"] }
 toml = { version = "1", features = ["preserve_order"] }
 
 [profile.release]
