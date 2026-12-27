@@ -48,6 +48,12 @@ struct Cli {
     /// Filter CPU models by a case-insensitive substring
     #[arg(long,requires="models",conflicts_with_all=["gpus","gpu","count"])]
     cpu: Option<String>,
+    /// Color policy (always also enables terminal layout)
+    #[arg(long, value_enum, default_value="auto", conflicts_with_all=["json","plain","init","submit"])]
+    color: display::Color,
+    /// Match colors to the terminal background
+    #[arg(long, value_enum, default_value="dark", conflicts_with_all=["json","plain","init","submit"])]
+    theme: display::Theme,
     /// Use the terminal layout even when piping output
     #[arg(long,conflicts_with_all=["plain","json","init","submit"])]
     pretty: bool,
@@ -145,6 +151,7 @@ impl Cli {
     }
     fn visual(&self) -> bool {
         self.pretty
+            || self.color == display::Color::Always
             || self.width.is_some()
             || (!self.plain
                 && !self.json

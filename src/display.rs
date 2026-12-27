@@ -6,17 +6,70 @@ use std::{
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-const HEAD: &str = "1;36";
-const GOOD: &str = "1;32";
-const WARN: &str = "1;33";
-const DIM: &str = "2";
-const BAD: &str = "1;31";
-const MINE: &str = "1;35";
+#[derive(Clone, Copy, Default, PartialEq, clap::ValueEnum)]
+pub enum Color {
+    #[default]
+    Auto,
+    Always,
+    Never,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, clap::ValueEnum)]
+pub enum Theme {
+    #[default]
+    Dark,
+    Light,
+}
+
+#[derive(Clone, Copy)]
+enum Depth {
+    Off,
+    Basic,
+    Indexed,
+    Rgb,
+}
+
+impl Depth {
+    fn detect(color: Color) -> Self {
+        let term = std::env::var("TERM").unwrap_or_default();
+        if color == Color::Never
+            || (color == Color::Auto
+                && (!io::stdout().is_terminal()
+                    || std::env::var_os("NO_COLOR").is_some()
+                    || term == "dumb"))
+        {
+            return Self::Off;
+        }
+        match std::env::var("COLORTERM").as_deref() {
+            Ok("truecolor" | "24bit") => Self::Rgb,
+            _ if term.ends_with("-direct") => Self::Rgb,
+            _ if term.contains("256color") || color == Color::Always => Self::Indexed,
+            _ => Self::Basic,
+        }
+    }
+}
+
+// ANSI fallback, then xterm index and RGB for each background.
+#[derive(Clone, Copy)]
+struct Ink(&'static str, (u8, [u8; 3]), (u8, [u8; 3]));
+const HEAD: Ink = Ink("1;36", (117, [116, 211, 255]), (25, [10, 83, 148]));
+const GOOD: Ink = Ink("1;32", (121, [113, 239, 173]), (22, [0, 103, 64]));
+const BADGE: Ink = Ink("1;7;32", GOOD.1, GOOD.2);
+const WARN: Ink = Ink("1;33", (222, [255, 211, 114]), (94, [134, 81, 0]));
+const HOT: Ink = Ink("33", (209, [255, 150, 95]), (130, [164, 66, 0]));
+const BAD: Ink = Ink("1;31", (210, [255, 127, 146]), (124, [178, 32, 61]));
+const MINE: Ink = Ink("1;35", (219, [251, 177, 232]), (126, [144, 35, 120]));
+const ARCH: Ink = Ink("35", (147, [184, 176, 255]), (55, [92, 55, 166]));
+const DIM: Ink = Ink("2", (246, [150, 163, 184]), (240, [91, 102, 122]));
+const RULE: Ink = Ink("2", (240, [79, 93, 116]), (248, [166, 178, 196]));
+const BOLD: Ink = Ink("1", (0, [0; 3]), (0, [0; 3]));
+const PLAIN: Ink = Ink("", (0, [0; 3]), (0, [0; 3]));
 
 pub struct Screen {
     pub output: String,
     width: usize,
-    color: bool,
+    color: Depth,
+    theme: Theme,
 }
 
 fn clean(text: &str) -> String {
@@ -78,21 +131,35 @@ impl Screen {
         Self {
             output: String::new(),
             width: usize::from(width.clamp(16, 512)),
-            color: io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none(),
+            color: Depth::detect(args.color),
+            theme: args.theme,
         }
     }
-    fn paint(&mut self, s: &str, style: &str) {
-        if self.color && !style.is_empty() && !s.is_empty() {
-            self.output.push_str("\x1b[");
-            self.output.push_str(style);
-            self.output.push('m');
+    fn paint(&mut self, s: &str, ink: Ink) {
+        use std::fmt::Write;
+        if matches!(self.color, Depth::Off) || ink.0.is_empty() || s.is_empty() {
             self.output.push_str(s);
-            self.output.push_str("\x1b[0m");
-        } else {
-            self.output.push_str(s)
+            return;
         }
+        let (index, [r, g, b]) = if self.theme == Theme::Light {
+            ink.2
+        } else {
+            ink.1
+        };
+        let weight = ink
+            .0
+            .rsplit_once(';')
+            .map_or("", |(attrs, _)| &ink.0[..=attrs.len()]);
+        match self.color {
+            Depth::Rgb if ink.0 != "1" => write!(self.output, "\x1b[{weight}38;2;{r};{g};{b}m"),
+            Depth::Indexed if ink.0 != "1" => write!(self.output, "\x1b[{weight}38;5;{index}m"),
+            _ => write!(self.output, "\x1b[{}m", ink.0),
+        }
+        .unwrap();
+        self.output.push_str(s);
+        self.output.push_str("\x1b[0m");
     }
-    fn line(&mut self, s: &str, style: &str) {
+    fn line(&mut self, s: &str, style: Ink) {
         for l in split(&clean(s), self.width) {
             self.paint(l, style);
             self.output.push('\n')
@@ -108,11 +175,11 @@ impl Screen {
         if gap >= 2 {
             self.paint(&title, HEAD);
             self.output.push_str(&" ".repeat(gap));
-            self.paint(&summary, "1");
+            self.paint(&summary, BOLD);
             self.output.push('\n');
         } else {
             self.line(&title, HEAD);
-            self.line(&summary, "1");
+            self.line(&summary, BOLD);
         }
     }
 
@@ -125,19 +192,19 @@ impl Screen {
         }
     }
 
-    fn paint_meter(&mut self, bar: &str) {
+    fn paint_meter(&mut self, bar: &str, muted: bool) {
         let rest = bar.trim_start_matches('█');
         let idle = rest.trim_start_matches('×');
         let busy = &bar[..bar.len() - rest.len()];
         let style = match 100 * busy.width() / bar.width().max(1) {
             95.. => BAD,
-            80.. => "1;38;5;208",
+            80.. => HOT,
             50.. => WARN,
             _ => GOOD,
         };
-        self.paint(busy, style);
+        self.paint(busy, if muted { DIM } else { style });
         self.paint(&rest[..rest.len() - idle.len()], WARN);
-        self.paint(idle, DIM);
+        self.paint(idle, RULE);
     }
 
     // Keep exact values. Wrap the widest fields first and use labelled lines
@@ -184,8 +251,8 @@ impl Screen {
                     .map(|(h, v)| format!("{h} {v}"))
                     .collect::<Vec<_>>()
                     .join("  ·  ");
-                self.line(&values, "");
-                self.line(&"╌".repeat(self.width), DIM)
+                self.line(&values, PLAIN);
+                self.line(&"╌".repeat(self.width), RULE)
             }
             return;
         }
@@ -211,7 +278,7 @@ impl Screen {
         for (i, row) in std::iter::once(head).chain(rows).enumerate() {
             let parts: Vec<_> = row.iter().zip(&widths).map(|(v, w)| split(v, *w)).collect();
             if i == 1 {
-                self.line(&"─".repeat(self.width), DIM);
+                self.line(&"─".repeat(self.width), RULE);
             }
             let available = free_col.is_some_and(|j| row[j].parse::<u64>().is_ok_and(|n| n > 0));
             let mine = row[0].starts_with('★');
@@ -243,15 +310,19 @@ impl Screen {
                         self.output.push_str(&" ".repeat(gap))
                     }
                     let pad = widths[j].saturating_sub(value.width());
+                    if i > 0 && key == "FREE" && available && !value.is_empty() {
+                        self.paint(&format!("{}{value}", " ".repeat(pad)), BADGE);
+                        continue;
+                    }
                     if right {
                         self.output.push_str(&" ".repeat(pad))
                     }
                     let style = if i == 0 {
-                        if key == "FREE" { GOOD } else { "1;36" }
+                        if key == "FREE" { GOOD } else { HEAD }
                     } else if key == "ARCH" && value != "?" {
-                        "35"
+                        ARCH
                     } else if (key == "MODEL" || is_model && j == 0) && available {
-                        "1"
+                        GOOD
                     } else if is_model && key == "WHERE" && !available {
                         DIM
                     } else if is_model && key == "MAX" && available {
@@ -276,10 +347,10 @@ impl Screen {
                     } else if value == "·" || value == "-" || value == "0" {
                         DIM
                     } else {
-                        ""
+                        PLAIN
                     };
                     if i > 0 && bar(key) {
-                        self.paint_meter(value);
+                        self.paint_meter(value, key == "LOAD" && free_col.is_some() && !available);
                     } else {
                         self.paint(value, style);
                     }
@@ -362,7 +433,7 @@ impl Screen {
                             s.push_str(&format!("  ·  {key} {}", c[i]))
                         }
                     }
-                    self.line(&s, "");
+                    self.line(&s, PLAIN);
                 }
             }
         }
@@ -751,7 +822,7 @@ mod tests {
     use crate::policy;
     fn draw(args: &Cli, rows: &[Row]) -> String {
         let mut screen = Screen::new(args);
-        screen.color = false;
+        screen.color = Depth::Off;
         screen.host("example", rows, args);
         screen.output
     }
@@ -767,7 +838,8 @@ mod tests {
         for width in [32, 60, 80, 100, 120] {
             let mut screen = Screen {
                 width,
-                color: false,
+                color: Depth::Off,
+                theme: Theme::Dark,
                 output: String::new(),
             };
             screen.title("GPU  ·  Slurm", "1/8 cards free   2 off   62% used");

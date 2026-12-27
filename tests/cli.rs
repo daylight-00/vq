@@ -259,3 +259,49 @@ fn visual_layout_is_opt_in_for_pipes() {
     assert!(!text.contains('\x1b'));
     assert!(!f.run(&["fast", "--pretty", "--json"]).status.success());
 }
+
+#[test]
+fn palettes_preserve_content_and_respect_color_policy() {
+    let f = Fixture::new();
+    let run = |color: &str, theme: &str, depth: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_vq"))
+            .current_dir(f.0.path())
+            .env("PATH", format!("{}:/usr/bin:/bin", f.0.path().display()))
+            .env("XDG_RUNTIME_DIR", f.0.path())
+            .env("NO_COLOR", "1")
+            .env("COLORTERM", depth)
+            .env("TERM", "xterm-256color")
+            .args([
+                "--config",
+                "config.toml",
+                "fast",
+                "--width",
+                "90",
+                "--color",
+                color,
+                "--theme",
+                theme,
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let plain = run("auto", "dark", "truecolor");
+    assert!(!plain.contains('\x1b'));
+    assert_eq!(plain, run("never", "light", ""));
+    for (theme, depth, badge) in [
+        ("dark", "truecolor", "38;2;113;239;173"),
+        ("light", "24bit", "38;2;0;103;64"),
+        ("dark", "", "38;5;121"),
+    ] {
+        let output = run("always", theme, depth);
+        assert!(output.contains(&format!("\x1b[1;7;{badge}m")));
+        let mut pieces = output.split("\x1b[");
+        let mut stripped = pieces.next().unwrap().to_owned();
+        for piece in pieces {
+            stripped.push_str(piece.split_once('m').unwrap().1);
+        }
+        assert_eq!(stripped, plain);
+    }
+}

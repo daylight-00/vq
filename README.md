@@ -20,8 +20,9 @@ ID  MODEL     STATE   VRAM MiB  UTIL  GPU USE
 ## Terminal views
 
 Interactive terminals use a width-aware layout. For Slurm GPU and model bars,
-█ means allocated, ░ means available and × means blocked. The fill color
-changes from green through yellow and orange to red as load increases.
+█ means allocated, ░ means available and × means blocked. Load colors range
+from green through yellow and orange to red. Rows with no free capacity
+use a muted load bar. Positive FREE counts have a contrasting background.
 Each nonempty state gets at least one cell in a rounded bar. The numbers next
 to them give exact counts. CPU counts show allocated / total logical CPUs.
 By default CPU capacity includes only Slurm nodes with no configured GPU
@@ -54,8 +55,11 @@ Pipes and redirected files default to plain tables. Use `--plain` for
 those tables in a terminal, `--pretty` to force the terminal layout in a
 pipe, or `--width 100` to choose a width (32–512 columns). For example,
 `watch -n 30 'vq --pretty -f'` refreshes the filtered overview.
-`NO_COLOR=1` keeps the layout without ANSI colors. JSON stays independent
-of terminal width and styling.
+The default dark palette supports true color (`COLORTERM=truecolor` or
+`24bit`), 256 colors and basic ANSI. Use `vq -m --theme light` on a light
+background. `NO_COLOR=1` or `--color never` disables styling.
+`--color always` overrides `NO_COLOR` and enables the terminal layout even
+in a pipe. JSON stays independent of terminal width and styling.
 
 ## Quick start
 
