@@ -74,6 +74,24 @@ fn cpu_name(h: &Host, node: &str, part: &str) -> Option<String> {
         .cloned()
 }
 
+// One GRES type can cover several products within the same cluster.
+fn gpu_name(h: &Host, node: &str, parts: &str, alias: &str) -> String {
+    let names = &h.gpu_models;
+    if !names.is_empty() {
+        if !node.is_empty()
+            && let Some(label) = names.get(&format!("{node}/{alias}"))
+        {
+            return label.clone();
+        }
+        for part in parts.split(',').filter(|p| !p.is_empty()) {
+            if let Some(label) = names.get(&format!("@{part}/{alias}")) {
+                return label.clone();
+            }
+        }
+    }
+    names.get(alias).map_or(alias, String::as_str).to_owned()
+}
+
 pub fn parse(data: &str, h: &Host, args: &Cli) -> Result<Rows> {
     let mut rows = vec![];
     match &h.kind {
@@ -142,11 +160,7 @@ pub fn parse(data: &str, h: &Host, args: &Cli) -> Result<Rows> {
                 }
                 if want_gpu(args) {
                     for (alias, a) in gpus {
-                        let model = h
-                            .gpu_models
-                            .get(&alias)
-                            .cloned()
-                            .unwrap_or_else(|| alias.clone());
+                        let model = gpu_name(h, &node, &partition, &alias);
                         if !args.matches_model(&alias) && !args.matches_model(&model) {
                             continue;
                         }
@@ -221,11 +235,8 @@ fn observed(d: Row, h: &Host, args: &Cli, node: String) -> Option<Device> {
     else {
         return None;
     };
-    let label = h
-        .gpu_models
-        .get(&model)
-        .cloned()
-        .unwrap_or_else(|| format!("{model} {}GB", (total_mib + 512) / 1024));
+    // Driver-visible memory can change with ECC. Keep it out of model identity.
+    let label = gpu_name(h, &node, "", &model);
     if !args.matches_model(&label) && !args.matches_model(&model) {
         return None;
     }
@@ -306,11 +317,19 @@ fn aggregate(args: &Cli, items: Vec<(String, Device)>) -> Vec<Group> {
         } else {
             format!("{host}/{}", d.node)
         };
-        let loc = group.locations.entry(name).or_insert_with(|| Location {
-            partition: d.partition,
-            spec: d.spec,
-            ..Default::default()
-        });
+        let loc = group
+            .locations
+            .entry(name)
+            .and_modify(|loc| {
+                if loc.spec != d.spec {
+                    loc.spec = "varies".into();
+                }
+            })
+            .or_insert_with(|| Location {
+                partition: d.partition,
+                spec: d.spec,
+                ..Default::default()
+            });
         loc.free += d.free;
         loc.total += d.total;
         loc.blocked += d.blocked;
@@ -571,6 +590,42 @@ NodeName=n2 Sockets=2 CoresPerSocket=4 ThreadsPerCore=1 RealMemory=65536
         );
         assert!(idle_threads("cpu 0", "cpu 1", 8).is_err());
     }
+    #[test]
+    fn gpu_variants_use_the_most_specific_mapping() {
+        let host: Host = toml::from_str(
+            r#"
+kind="slurm"
+gpu_models={card="Base", "@fast/card"="Variant A", "n1/card"="Variant B"}
+"#,
+        )
+        .unwrap();
+        assert_eq!(gpu_name(&host, "n1", "fast", "card"), "Variant B");
+        assert_eq!(gpu_name(&host, "n2", "shared,fast", "card"), "Variant A");
+        assert_eq!(gpu_name(&host, "n3", "shared", "card"), "Base");
+        assert_eq!(gpu_name(&host, "n3", "shared", "other"), "other");
+    }
+
+    #[test]
+    fn reported_memory_does_not_define_a_product() {
+        let host: Host = toml::from_str("kind='workstation'").unwrap();
+        let args = Cli::default();
+        let data =
+            "@GPU\n0, A, NVIDIA Card, 0, 23028, 0\n1, B, NVIDIA Card, 0, 24564, 0\n---apps---\n";
+        let items = parse(data, &host, &args)
+            .unwrap()
+            .into_iter()
+            .map(|r| {
+                let Row::Hardware(d) = r else { panic!() };
+                ("desktop".into(), d)
+            })
+            .collect();
+        let groups = aggregate(&args, items);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].model, "Card");
+        assert_eq!(groups[0].total, 2);
+        assert_eq!(groups[0].locations["desktop"].spec, "varies");
+    }
+
     #[test]
     fn workstation_cpu_and_gpu_counts() {
         let host: Host = toml::from_str("kind='workstation'").unwrap();

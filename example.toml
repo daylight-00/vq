@@ -10,6 +10,7 @@ kind = "workstation"
 host = "local"
 idle_memory_mib = 1024
 idle_util_pct = 10
+# gpu_models = { "RTX A5000" = "NVIDIA RTX A5000 24GB" }
 
 # [cluster]
 # kind = "slurm"
@@ -18,4 +19,4 @@ idle_util_pct = 10
 # users = ["alice", "researcher"]
 # storage_path = "/shared"
 # cpu_models = { n01 = "AMD EPYC 7542", "@train" = "AMD EPYC 9354" }
-# gpu_models = { a100 = "A100 PCIe 80GB" }
+# gpu_models = { a100 = "NVIDIA A100 80GB", "n01/a100" = "NVIDIA A100 PCIe 80GB" }

@@ -180,16 +180,32 @@ qualifying nodes before summing.
 
 Slurm reports GPU resource labels and may omit CPU model names. Supply
 verified mappings per host in your private configuration. For CPUs the
-lookup order is node, @partition, then *. For GPUs use the Slurm GRES type
-or the workstation model without the NVIDIA prefix. Use identical display
-names to merge equivalent hardware across clusters, and distinct names
-for cards that differ in memory or interconnect.
+lookup order is node, @partition, then *. For GPUs, vq checks
+`node/type`, then `@partition/type` in displayed partition order, then `type`.
+Use the Slurm GRES type for scheduler data. For workstation and fallback
+telemetry, use the driver model without the leading `NVIDIA `. Fallback
+nodes also support `node/model`.
+
+Use the same label for the same product across hosts. Include nominal VRAM
+and variants such as SXM or PCIe when known. Leave uncertain details out.
+These labels describe hardware and do not guarantee identical numerical
+results. Model lookup uses local configuration without probing compute nodes
+or submitting jobs.
 
 ```toml
 [east]
 kind = "slurm"
 cpu_models = { n01 = "AMD EPYC 7542", "@train" = "AMD EPYC 9354" }
-gpu_models = { a100 = "A100 PCIe 80GB" }
+[east.gpu_models]
+a100 = "NVIDIA A100 80GB"
+"@train/a100" = "NVIDIA A100 SXM4 80GB"
+"n01/a100" = "NVIDIA A100 PCIe 80GB"
+
+[desktop]
+kind = "workstation"
+host = "local"
+cpu_models = { local = "AMD Ryzen 5 2600" }
+gpu_models = { "RTX A5000" = "NVIDIA RTX A5000 24GB" }
 ```
 
 In a legacy INI section, use `cpu_models = n01:AMD EPYC 7542 | @train:AMD EPYC 9354`.
@@ -201,7 +217,10 @@ guarantee immediate scheduling or permission to submit CPU-only work.
 
 Linux workstations use /proc/cpuinfo, a 200 ms /proc/stat sample and
 nvidia-smi. The CPU estimate is the idle fraction times online logical CPUs,
-rounded down. GPU labels include approximate memory unless overridden.
+rounded down. Unmapped GPUs keep their reported name or GRES type.
+Driver-reported MiB appear in `-mn` and JSON for observed cards. Differences
+such as ECC overhead do not split a model group. The per-node spec reads
+`varies` when devices in that group report different specs.
 Estimates stay separate from scheduler allocations. A configured fallback
 can provide estimated GPU counts during outages. CPU counts require the
 controller. Cross-host grouping cannot be combined with --stream.
