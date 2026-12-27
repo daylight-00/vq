@@ -50,18 +50,21 @@ fn split(text: &str, width: usize) -> Vec<&str> {
     lines.push(&text[start..]);
     lines
 }
-fn meter(used: u64, total: u64, blocked: u64, len: usize) -> String {
+pub(crate) fn meter(used: u64, total: u64, blocked: u64, len: usize) -> String {
     if total == 0 {
         return String::new();
     }
-    let scale = |n: u64| ((n.min(total) as f64 / total as f64) * len as f64).round() as usize;
-    let busy = scale(used);
-    let end = scale(used + blocked);
+    // Reserve one cell for each nonempty state when there is room.
+    let free = total.saturating_sub(used.saturating_add(blocked));
+    let mark = |n| usize::from(n > 0 && len >= 3);
+    let scale = |n: u64| ((n as u128 * len as u128 + total as u128 / 2) / total as u128) as usize;
+    let busy = scale(used).clamp(mark(used), len - mark(blocked) - mark(free));
+    let end = scale(total - free).clamp(busy + mark(blocked), len - mark(free));
     format!(
         "{}{}{}",
-        "━".repeat(busy),
+        "█".repeat(busy),
         "×".repeat(end - busy),
-        "·".repeat(len - end)
+        "░".repeat(len - end)
     )
 }
 
@@ -79,7 +82,7 @@ impl Screen {
         }
     }
     fn paint(&mut self, s: &str, style: &str) {
-        if self.color && !style.is_empty() {
+        if self.color && !style.is_empty() && !s.is_empty() {
             self.output.push_str("\x1b[");
             self.output.push_str(style);
             self.output.push('m');
@@ -99,9 +102,42 @@ impl Screen {
         if !self.output.is_empty() {
             self.output.push('\n')
         }
-        let title = format!("▎{name}  {summary}");
-        let fill = self.width.saturating_sub(title.width() + 2);
-        self.line(format!("{title}  {}", "─".repeat(fill)).trim_end(), HEAD);
+        let title = format!("▎{}", clean(name));
+        let summary = clean(summary);
+        let gap = self.width.saturating_sub(title.width() + summary.width());
+        if gap >= 2 {
+            self.paint(&title, HEAD);
+            self.output.push_str(&" ".repeat(gap));
+            self.paint(&summary, "1");
+            self.output.push('\n');
+        } else {
+            self.line(&title, HEAD);
+            self.line(&summary, "1");
+        }
+    }
+
+    pub fn model_bar_width(&self, nodes: bool) -> usize {
+        match self.width.saturating_sub(if nodes { 20 } else { 0 }) {
+            120.. => 12,
+            98.. => 9,
+            80.. => 6,
+            _ => 0,
+        }
+    }
+
+    fn paint_meter(&mut self, bar: &str) {
+        let rest = bar.trim_start_matches('█');
+        let idle = rest.trim_start_matches('×');
+        let busy = &bar[..bar.len() - rest.len()];
+        let style = match 100 * busy.width() / bar.width().max(1) {
+            95.. => BAD,
+            80.. => "1;38;5;208",
+            50.. => WARN,
+            _ => GOOD,
+        };
+        self.paint(busy, style);
+        self.paint(&rest[..rest.len() - idle.len()], WARN);
+        self.paint(idle, DIM);
     }
 
     // Keep exact values. Wrap the widest fields first and use labelled lines
@@ -110,7 +146,14 @@ impl Screen {
         if rows.is_empty() {
             return;
         }
-        let safe_headers: Vec<_> = headers.iter().map(|h| clean(h)).collect();
+        let is_model = headers.starts_with(&["MODEL", "ARCH"]);
+        let mut safe_headers: Vec<_> = headers.iter().map(|h| clean(h)).collect();
+        if is_model && self.width < 110 && rows.iter().all(|row| row[0].starts_with("NVIDIA ")) {
+            safe_headers[0] = "NVIDIA MODEL".into();
+            for row in &mut rows {
+                row[0].drain(.."NVIDIA ".len());
+            }
+        }
         let headers: Vec<_> = safe_headers.iter().map(String::as_str).collect();
         let mut widths: Vec<_> = headers.iter().map(|h| h.width()).collect();
         for row in &mut rows {
@@ -120,9 +163,18 @@ impl Screen {
                 *w = (*w).max(v.width());
             }
         }
-        let gap = if self.width < 72 { 1 } else { 2 };
+        let gap = if self.width < 72 || (is_model && self.width < 110) {
+            1
+        } else {
+            2
+        };
         let space = self.width.saturating_sub((widths.len() - 1) * gap);
-        let min: Vec<_> = headers.iter().map(|h| h.width().max(3)).collect();
+        let bar = |s: &str| matches!(s, "LOAD" | "CPU USE" | "GPU USE" | "VRAM USE");
+        let min: Vec<_> = headers
+            .iter()
+            .zip(&widths)
+            .map(|(h, w)| if bar(h) { *w } else { h.width().max(3) })
+            .collect();
         if min.iter().sum::<usize>() > space {
             for row in rows {
                 let values = headers
@@ -140,15 +192,28 @@ impl Screen {
         while widths.iter().sum::<usize>() > space {
             let Some(i) = (0..widths.len())
                 .filter(|&i| widths[i] > min[i])
-                .max_by_key(|&i| widths[i])
+                .max_by_key(|&i| {
+                    widths[i]
+                        + if headers[i] == "WHERE" && widths[i] > 15 {
+                            9
+                        } else {
+                            0
+                        }
+                })
             else {
                 break;
             };
             widths[i] -= 1;
         }
+
+        let free_col = headers.iter().position(|h| *h == "FREE");
         let head = headers.iter().map(|s| s.to_string()).collect();
         for (i, row) in std::iter::once(head).chain(rows).enumerate() {
             let parts: Vec<_> = row.iter().zip(&widths).map(|(v, w)| split(v, *w)).collect();
+            if i == 1 {
+                self.line(&"─".repeat(self.width), DIM);
+            }
+            let available = free_col.is_some_and(|j| row[j].parse::<u64>().is_ok_and(|n| n > 0));
             let mine = row[0].starts_with('★');
             for n in 0..parts.iter().map(Vec::len).max().unwrap_or(0) {
                 for (j, lines) in parts.iter().enumerate() {
@@ -182,7 +247,15 @@ impl Screen {
                         self.output.push_str(&" ".repeat(pad))
                     }
                     let style = if i == 0 {
+                        if key == "FREE" { GOOD } else { "1;36" }
+                    } else if key == "ARCH" && value != "?" {
+                        "35"
+                    } else if (key == "MODEL" || is_model && j == 0) && available {
+                        "1"
+                    } else if is_model && key == "WHERE" && !available {
                         DIM
+                    } else if is_model && key == "MAX" && available {
+                        GOOD
                     } else if row[0] == "Total" {
                         HEAD
                     } else if mine || (key == "MINE" && value != "0") {
@@ -192,10 +265,7 @@ impl Screen {
                         "FAILED" | "DEGRADED" | "UNKNOWN" | "down" | "draining" | "drained"
                     ) {
                         BAD
-                    } else if value.contains("drain")
-                        || value.contains("STALE")
-                        || value.contains('×') && key == "LOAD"
-                    {
+                    } else if value.contains("drain") || value.contains("STALE") {
                         WARN
                     } else if matches!(value, "idle?" | "OK" | "R")
                         || (key == "FREE" && value != "0" && value != "-")
@@ -205,12 +275,14 @@ impl Screen {
                         WARN
                     } else if value == "·" || value == "-" || value == "0" {
                         DIM
-                    } else if key == "LOAD" || key == "GPU USE" {
-                        HEAD
                     } else {
                         ""
                     };
-                    self.paint(value, style);
+                    if i > 0 && bar(key) {
+                        self.paint_meter(value);
+                    } else {
+                        self.paint(value, style);
+                    }
                     if !right && j + 1 < widths.len() {
                         self.output.push_str(&" ".repeat(pad))
                     }
@@ -685,8 +757,35 @@ mod tests {
     }
     #[test]
     fn disjoint_capacity() {
-        assert_eq!(meter(2, 4, 1, 4), "━━×·");
+        assert_eq!(meter(2, 4, 1, 4), "██×░");
         assert_eq!(meter(0, 0, 0, 4), "");
+    }
+    #[test]
+    fn model_load_and_width() {
+        assert_eq!(meter(1, 1000, 1, 6), "█×░░░░");
+        assert_eq!(meter(999, 1000, 0, 6), "█████░");
+        for width in [32, 60, 80, 100, 120] {
+            let mut screen = Screen {
+                width,
+                color: false,
+                output: String::new(),
+            };
+            screen.title("GPU  ·  Slurm", "1/8 cards free   2 off   62% used");
+            screen.grid(
+                &["MODEL", "ARCH", "LOAD", "FREE", "WHERE"],
+                vec![vec![
+                    "NVIDIA Test GPU".into(),
+                    "Test".into(),
+                    meter(5, 8, 2, 8),
+                    "1".into(),
+                    "host×1".into(),
+                ]],
+            );
+            assert!(screen.output.lines().all(|l| l.width() <= width));
+            assert!(screen.output.contains("NVIDIA"));
+            assert!(screen.output.contains("█████××░"));
+            assert!(!screen.output.contains('\x1b'));
+        }
     }
     #[test]
     fn narrow_and_wide() {

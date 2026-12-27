@@ -6,19 +6,23 @@ submit an existing batch script over SSH.
 
 ```text
 $ vq --gpu-cpus
-▎cluster  GPU 5/8  ━━━━━━━━····  3 free  ───────────────────────────────
+▎cluster                                  GPU 5/8  ████████░░░░  3 free
 PARTITION  MODEL  LOAD    USED  FREE     CPU  FREE ON / FLAGS
-batch      a100   ━━━━··   5/8     3  40/128  node01×1 node02×2
+────────────────────────────────────────────────────────────────────────
+batch      a100   ████░░   5/8     3  40/128  node01×1 node02×2
 
-▎desktop  1/1 possibly idle  ───────────────────────────────────────────
+▎desktop                                               1/1 possibly idle
 ID  MODEL     STATE   VRAM MiB  UTIL  GPU USE
- 0  RTX 4090  idle?  240/24564    1%  ··········
+────────────────────────────────────────────────────────────────────────
+ 0  RTX 4090  idle?  240/24564    1%  █░░░░░░░░░
 ```
 
 ## Terminal views
 
-Interactive terminals use a width-aware layout. For Slurm, ━ means allocated,
-· means available and × means blocked. Charts are rounded. The numbers next
+Interactive terminals use a width-aware layout. For Slurm GPU and model bars,
+█ means allocated, ░ means available and × means blocked. The fill color
+changes from green through yellow and orange to red as load increases.
+Each nonempty state gets at least one cell in a rounded bar. The numbers next
 to them give exact counts. CPU counts show allocated / total logical CPUs.
 By default CPU capacity includes only Slurm nodes with no configured GPU
 GRES, even in mixed partitions. Use `--gpu-cpus` to include GPU nodes.
@@ -173,7 +177,9 @@ NVIDIA A100 PCIe 80GB  Ampere     4     16    0    2  east/train×2 west/batch×
 
 Here no single node can supply four cards. MAX is the largest free count
 on one node. OFF counts unallocated units excluded by node state or lack
-of CPU capacity. WHERE shows free counts by host and partition. Shared
+of CPU capacity. WHERE shows free counts by host and partition. In terminal
+views, a model with free capacity lists only locations with availability.
+Otherwise the listed locations have no free units. Shared
 nodes count once. Filters change the scope of totals. With -f, totals cover
 the displayed models, including their busy nodes. The count filter selects
 qualifying nodes before summing.

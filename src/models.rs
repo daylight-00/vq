@@ -1,7 +1,7 @@
 use crate::{
     Cli,
     config::{Host, Kind},
-    display::Screen,
+    display::{Screen, meter},
     query::{self, Rows},
     row::Row,
 };
@@ -421,6 +421,12 @@ pub fn render(
         return Ok(());
     }
     let mut screen = Screen::new(args);
+    let visual = args.visual();
+    let bar_width = if visual {
+        screen.model_bar_width(args.nodes)
+    } else {
+        0
+    };
     for resource in ["GPU", "CPU"] {
         for estimated in [false, true] {
             let subset: Vec<_> = models
@@ -444,26 +450,43 @@ pub fn render(
                     "SPEC",
                 ];
             }
+            let load_index = if args.nodes { 4 } else { 2 };
+            if bar_width > 0 {
+                headers.insert(load_index, "LOAD");
+            }
             let mut free = 0;
             let mut total = 0;
+            let mut blocked = 0;
+            let mut push = |mut row: Vec<String>, free, total: u64, off| {
+                if bar_width > 0 {
+                    row.insert(load_index, meter(total - free - off, total, off, bar_width));
+                }
+                body.push(row);
+            };
             for g in subset {
                 free += g.free;
                 total += g.total;
+                blocked += g.blocked;
                 if args.nodes {
                     for (name, l) in &g.locations {
                         if args.free && l.free == 0 {
                             continue;
                         }
-                        body.push(vec![
-                            g.model.clone(),
-                            g.arch.as_deref().unwrap_or("?").to_owned(),
-                            name.clone(),
-                            l.partition.clone(),
-                            l.free.to_string(),
-                            l.total.to_string(),
-                            l.blocked.to_string(),
-                            l.spec.clone(),
-                        ]);
+                        push(
+                            vec![
+                                g.model.clone(),
+                                g.arch.as_deref().unwrap_or("?").to_owned(),
+                                name.clone(),
+                                l.partition.clone(),
+                                l.free.to_string(),
+                                l.total.to_string(),
+                                l.blocked.to_string(),
+                                l.spec.clone(),
+                            ],
+                            l.free,
+                            l.total,
+                            l.blocked,
+                        );
                     }
                 } else {
                     let mut places = IndexMap::new();
@@ -478,19 +501,30 @@ pub fn render(
                     }
                     let where_ = places
                         .iter()
-                        .filter(|(_, n)| !args.free || **n > 0)
-                        .map(|(s, n)| format!("{s}×{n}"))
+                        .filter(|(_, n)| !(args.free || visual && g.free > 0) || **n > 0)
+                        .map(|(s, n)| {
+                            if visual && *n == 0 {
+                                s.clone()
+                            } else {
+                                format!("{s}×{n}")
+                            }
+                        })
                         .collect::<Vec<_>>()
                         .join(" ");
-                    body.push(vec![
-                        g.model.clone(),
-                        g.arch.as_deref().unwrap_or("?").to_owned(),
-                        g.free.to_string(),
-                        g.total.to_string(),
-                        g.blocked.to_string(),
-                        g.max_free.to_string(),
-                        where_,
-                    ]);
+                    push(
+                        vec![
+                            g.model.clone(),
+                            g.arch.as_deref().unwrap_or("?").to_owned(),
+                            g.free.to_string(),
+                            g.total.to_string(),
+                            g.blocked.to_string(),
+                            g.max_free.to_string(),
+                            where_,
+                        ],
+                        g.free,
+                        g.total,
+                        g.blocked,
+                    );
                 }
             }
             let unit = if resource == "GPU" {
@@ -503,11 +537,19 @@ pub fn render(
             } else {
                 "Slurm"
             };
-            if args.visual() {
-                screen.title(
-                    resource,
-                    &format!("{free}/{total} {unit} free  ·  {source}"),
-                );
+            if visual {
+                let mut summary = format!("{free}/{total} {unit} free");
+                if blocked > 0 {
+                    summary.push_str(&format!("   {blocked} off"));
+                }
+                if total > 0 {
+                    let used = total - free - blocked;
+                    summary.push_str(&format!(
+                        "   {:.0}% used",
+                        used as f64 * 100.0 / total as f64
+                    ));
+                }
+                screen.title(&format!("{resource}  ·  {source}"), &summary);
                 screen.grid(&headers, body);
             } else {
                 writeln!(out, "{resource}  {source}  {free}/{total} {unit} free")?;
