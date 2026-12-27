@@ -54,7 +54,8 @@ impl Depth {
 struct Ink(&'static str, (u8, [u8; 3]), (u8, [u8; 3]));
 const HEAD: Ink = Ink("1;36", (117, [116, 211, 255]), (25, [10, 83, 148]));
 const GOOD: Ink = Ink("1;32", (121, [113, 239, 173]), (22, [0, 103, 64]));
-const BADGE: Ink = Ink("1;7;32", GOOD.1, GOOD.2);
+const AVAILABLE: Ink = Ink("32", GOOD.1, GOOD.2);
+const BADGE: Ink = Ink("7;32", GOOD.1, GOOD.2);
 const WARN: Ink = Ink("1;33", (222, [255, 211, 114]), (94, [134, 81, 0]));
 const HOT: Ink = Ink("33", (209, [255, 150, 95]), (130, [164, 66, 0]));
 const BAD: Ink = Ink("1;31", (210, [255, 127, 146]), (124, [178, 32, 61]));
@@ -322,11 +323,11 @@ impl Screen {
                     } else if key == "ARCH" && value != "?" {
                         ARCH
                     } else if (key == "MODEL" || is_model && j == 0) && available {
-                        GOOD
+                        AVAILABLE
                     } else if is_model && key == "WHERE" && !available {
                         DIM
                     } else if is_model && key == "MAX" && available {
-                        GOOD
+                        AVAILABLE
                     } else if row[0] == "Total" {
                         HEAD
                     } else if mine || (key == "MINE" && value != "0") {
@@ -338,9 +339,9 @@ impl Screen {
                         BAD
                     } else if value.contains("drain") || value.contains("STALE") {
                         WARN
-                    } else if matches!(value, "idle?" | "OK" | "R")
-                        || (key == "FREE" && value != "0" && value != "-")
-                    {
+                    } else if value == "idle?" {
+                        AVAILABLE
+                    } else if matches!(value, "OK" | "R") {
                         GOOD
                     } else if matches!(value, "PD" | "compute") || (key == "OFF" && value != "0") {
                         WARN

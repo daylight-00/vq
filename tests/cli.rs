@@ -296,7 +296,7 @@ fn palettes_preserve_content_and_respect_color_policy() {
         ("dark", "", "38;5;121"),
     ] {
         let output = run("always", theme, depth);
-        assert!(output.contains(&format!("\x1b[1;7;{badge}m")));
+        assert!(output.contains(&format!("\x1b[7;{badge}m")));
         let mut pieces = output.split("\x1b[");
         let mut stripped = pieces.next().unwrap().to_owned();
         for piece in pieces {
