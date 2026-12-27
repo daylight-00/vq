@@ -55,7 +55,6 @@ struct Ink(&'static str, (u8, [u8; 3]), (u8, [u8; 3]));
 const HEAD: Ink = Ink("1;36", (117, [116, 211, 255]), (25, [10, 83, 148]));
 const GOOD: Ink = Ink("1;32", (121, [113, 239, 173]), (22, [0, 103, 64]));
 const AVAILABLE: Ink = Ink("32", GOOD.1, GOOD.2);
-const MODEL_FREE: Ink = Ink("97", (231, [255, 255, 255]), (16, [0, 0, 0]));
 const MODEL_BUSY: Ink = Ink("90", (243, [116, 123, 136]), (245, [128, 134, 145]));
 const BADGE: Ink = Ink("7;32", GOOD.1, GOOD.2);
 const WARN: Ink = Ink("1;33", (222, [255, 211, 114]), (94, [134, 81, 0]));
@@ -330,7 +329,7 @@ impl Screen {
                         && (free_col.is_some() || device_state)
                         && value != "-"
                     {
-                        if available { MODEL_FREE } else { MODEL_BUSY }
+                        if available { PLAIN } else { MODEL_BUSY }
                     } else if is_model && key == "WHERE" && !available {
                         DIM
                     } else if is_model && key == "MAX" && available {
@@ -855,7 +854,7 @@ mod tests {
             ],
         );
         assert!(screen.output.contains("\x1b[38;2;116;123;136mA"));
-        assert!(screen.output.contains("\x1b[38;2;255;255;255mB"));
+        assert!(screen.output.contains("\nB "));
         assert!(screen.output.contains("\x1b[7;38;2;113;239;173m   1"));
     }
     #[test]
