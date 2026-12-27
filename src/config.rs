@@ -12,6 +12,10 @@ pub type Hosts = IndexMap<String, Host>;
 #[derive(Deserialize)]
 pub struct Host {
     pub host: Option<String>,
+    #[serde(default)]
+    pub cpu_models: IndexMap<String, String>,
+    #[serde(default)]
+    pub gpu_models: IndexMap<String, String>,
     pub timeout: Option<std::num::NonZeroU32>,
     pub ssh_multiplex: Option<bool>,
     pub ssh_persist: Option<u32>,
@@ -97,6 +101,18 @@ fn legacy(input: &str) -> Result<Hosts> {
         for (key, value) in options {
             let key = key.to_ascii_lowercase();
             let v = match key.as_str() {
+                "cpu_models" | "gpu_models" => {
+                    let mut map = toml::Table::new();
+                    for pair in value.split('|') {
+                        let (id, label) = pair.split_once(':').context("expected key:model")?;
+                        ensure!(
+                            map.insert(id.trim().to_string(), label.trim().into())
+                                .is_none(),
+                            "duplicate model mapping"
+                        );
+                    }
+                    toml::Value::Table(map)
+                }
                 "fallback_nodes" => {
                     let mut nodes = toml::Table::new();
                     for pair in value.split_whitespace() {

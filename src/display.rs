@@ -95,7 +95,7 @@ impl Screen {
             self.output.push('\n')
         }
     }
-    fn title(&mut self, name: &str, summary: &str) {
+    pub fn title(&mut self, name: &str, summary: &str) {
         if !self.output.is_empty() {
             self.output.push('\n')
         }
@@ -106,7 +106,7 @@ impl Screen {
 
     // Keep exact values. Wrap the widest fields first and use labelled lines
     // when even the headings would overflow the available columns.
-    fn grid(&mut self, headers: &[&str], mut rows: Vec<Vec<String>>) {
+    pub fn grid(&mut self, headers: &[&str], mut rows: Vec<Vec<String>>) {
         if rows.is_empty() {
             return;
         }
@@ -161,6 +161,7 @@ impl Screen {
                                 | "CPU"
                                 | "GPU"
                                 | "USED"
+                                | "MAX"
                                 | "TOTAL"
                                 | "MINE"
                                 | "OTHER"
@@ -231,6 +232,7 @@ impl Screen {
             return;
         };
         match first {
+            Row::Hardware(_) => unreachable!("grouped by model"),
             Row::Slurm { .. } => self.slurm(name, rows, args),
             Row::Ownership { .. } => self.ownership(name, rows, args.qos),
             Row::User { .. } => self.users(name, rows),

@@ -2,6 +2,7 @@ mod config;
 mod display;
 mod fallback;
 mod health;
+mod models;
 mod nvml;
 mod policy;
 mod query;
@@ -23,6 +24,18 @@ use std::{
 #[derive(Parser, Default)]
 #[command(version, about)]
 struct Cli {
+    /// Group CPU and GPU capacity by model across hosts
+    #[arg(short='m',long,conflicts_with_all=["mode","mine","identity","stream","direct","last_known"])]
+    models: bool,
+    /// Show CPU models only
+    #[arg(long,requires="models",conflicts_with_all=["gpus","gpu","count"])]
+    cpus: bool,
+    /// Show GPU models only
+    #[arg(long, requires = "models")]
+    gpus: bool,
+    /// Filter CPU models by a case-insensitive substring
+    #[arg(long,requires="models",conflicts_with_all=["gpus","gpu","count"])]
+    cpu: Option<String>,
     /// Use the terminal layout even when piping output
     #[arg(long,conflicts_with_all=["plain","json","init","submit"])]
     pretty: bool,
@@ -298,6 +311,9 @@ fn render(
     results: Vec<Result<query::Rows>>,
 ) -> Result<()> {
     let mut out = io::stdout().lock();
+    if args.models {
+        return models::render(args, selected, results, &mut out);
+    }
     if args.json {
         let mut data = IndexMap::new();
         let mut errors = IndexMap::new();

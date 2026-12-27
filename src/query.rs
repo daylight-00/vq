@@ -18,7 +18,13 @@ pub async fn query(name: &str, h: &Host, args: &Cli) -> Result<(Rows, &'static s
     if args.health {
         return crate::health::check(name, h, args).await;
     }
-    if args.users || args.jobs || args.limits || args.qos || args.all {
+    if (args.models && !crate::models::want_gpu(args))
+        || args.users
+        || args.jobs
+        || args.limits
+        || args.qos
+        || args.all
+    {
         return primary(name, h, args, None).await;
     }
     if let Kind::Slurm {
@@ -45,7 +51,18 @@ pub async fn query(name: &str, h: &Host, args: &Cli) -> Result<(Rows, &'static s
         let reason = if args.direct {
             None
         } else {
-            match primary(name, h, args, history.as_deref()).await {
+            match primary(
+                name,
+                h,
+                args,
+                if args.models {
+                    None
+                } else {
+                    history.as_deref()
+                },
+            )
+            .await
+            {
                 Ok(result) => return Ok(result),
                 Err(e) => {
                     eprintln!(
@@ -59,7 +76,20 @@ pub async fn query(name: &str, h: &Host, args: &Cli) -> Result<(Rows, &'static s
             .and_then(|p| p.metadata().ok()?.modified().ok()?.elapsed().ok())
             .map(|d| d.as_secs());
         let timeout = args.timeout.or(*fallback_timeout).map_or(45, |n| n.get());
-        return crate::fallback::observe(via, fallback_nodes, h, args, timeout, age, reason).await;
+        let raw = Cli {
+            no_mux: args.no_mux,
+            ..Default::default()
+        };
+        return crate::fallback::observe(
+            via,
+            fallback_nodes,
+            h,
+            if args.models { &raw } else { args },
+            timeout,
+            age,
+            reason,
+        )
+        .await;
     }
     ensure!(
         !args.direct && !args.last_known,
@@ -77,6 +107,10 @@ async fn primary(
     let host = h.host.as_deref().unwrap_or(name);
     let policy;
     let command = match &h.kind {
+        _ if args.models => {
+            policy = crate::models::command(h, args);
+            policy.as_str()
+        }
         Kind::Slurm { users, .. }
             if args.users || args.jobs || args.limits || args.qos || args.all =>
         {
@@ -147,6 +181,9 @@ pub fn fields<'a, const N: usize>(
 }
 
 fn parse(data: &str, h: &Host, args: &Cli) -> Result<Rows> {
+    if args.models {
+        return crate::models::parse(data, h, args);
+    }
     match &h.kind {
         Kind::Slurm { exclude, .. }
             if args.users || args.jobs || args.limits || args.qos || args.all =>

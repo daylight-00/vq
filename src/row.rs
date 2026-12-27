@@ -13,6 +13,7 @@ pub struct Allocation {
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum Row {
+    Hardware(crate::models::Device),
     Health {
         access: String,
         slurm: String,
@@ -98,6 +99,7 @@ pub enum Row {
 impl Row {
     pub fn cells(&self) -> Vec<String> {
         match self {
+            Self::Hardware(_) => unreachable!("grouped by model"),
             Self::Health {
                 access,
                 slurm,
