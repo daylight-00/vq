@@ -22,7 +22,7 @@ ID  MODEL     STATE   VRAM MiB  UTIL  GPU USE
 Interactive terminals use a width-aware layout. For Slurm GPU and model bars,
 █ means allocated, ░ means available and × means blocked. Load colors range
 from green through yellow and orange to red. Rows with no free capacity
-use a muted load bar. Positive FREE counts have a contrasting background.
+use a gray model name and a muted load bar. Positive FREE counts have a contrasting background.
 Each nonempty state gets at least one cell in a rounded bar. The numbers next
 to them give exact counts. CPU counts show allocated / total logical CPUs.
 By default CPU capacity includes only Slurm nodes with no configured GPU

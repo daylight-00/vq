@@ -55,6 +55,8 @@ struct Ink(&'static str, (u8, [u8; 3]), (u8, [u8; 3]));
 const HEAD: Ink = Ink("1;36", (117, [116, 211, 255]), (25, [10, 83, 148]));
 const GOOD: Ink = Ink("1;32", (121, [113, 239, 173]), (22, [0, 103, 64]));
 const AVAILABLE: Ink = Ink("32", GOOD.1, GOOD.2);
+const MODEL_FREE: Ink = Ink("97", (231, [255, 255, 255]), (16, [0, 0, 0]));
+const MODEL_BUSY: Ink = Ink("90", (243, [116, 123, 136]), (245, [128, 134, 145]));
 const BADGE: Ink = Ink("7;32", GOOD.1, GOOD.2);
 const WARN: Ink = Ink("1;33", (222, [255, 211, 114]), (94, [134, 81, 0]));
 const HOT: Ink = Ink("33", (209, [255, 150, 95]), (130, [164, 66, 0]));
@@ -275,13 +277,15 @@ impl Screen {
         }
 
         let free_col = headers.iter().position(|h| *h == "FREE");
+        let device_state = headers.starts_with(&["ID", "MODEL", "STATE"]);
         let head = headers.iter().map(|s| s.to_string()).collect();
         for (i, row) in std::iter::once(head).chain(rows).enumerate() {
             let parts: Vec<_> = row.iter().zip(&widths).map(|(v, w)| split(v, *w)).collect();
             if i == 1 {
                 self.line(&"─".repeat(self.width), RULE);
             }
-            let available = free_col.is_some_and(|j| row[j].parse::<u64>().is_ok_and(|n| n > 0));
+            let available = free_col.is_some_and(|j| row[j].parse::<u64>().is_ok_and(|n| n > 0))
+                || (device_state && row[2] == "idle?");
             let mine = row[0].starts_with('★');
             for n in 0..parts.iter().map(Vec::len).max().unwrap_or(0) {
                 for (j, lines) in parts.iter().enumerate() {
@@ -322,8 +326,11 @@ impl Screen {
                         if key == "FREE" { GOOD } else { HEAD }
                     } else if key == "ARCH" && value != "?" {
                         ARCH
-                    } else if (key == "MODEL" || is_model && j == 0) && available {
-                        AVAILABLE
+                    } else if (key == "MODEL" || is_model && j == 0)
+                        && (free_col.is_some() || device_state)
+                        && value != "-"
+                    {
+                        if available { MODEL_FREE } else { MODEL_BUSY }
                     } else if is_model && key == "WHERE" && !available {
                         DIM
                     } else if is_model && key == "MAX" && available {
@@ -831,6 +838,25 @@ mod tests {
     fn disjoint_capacity() {
         assert_eq!(meter(2, 4, 1, 4), "██×░");
         assert_eq!(meter(0, 0, 0, 4), "");
+    }
+    #[test]
+    fn model_contrast_keeps_free_badge() {
+        let mut screen = Screen {
+            width: 100,
+            color: Depth::Rgb,
+            theme: Theme::Dark,
+            output: String::new(),
+        };
+        screen.grid(
+            &["MODEL", "ARCH", "FREE"],
+            vec![
+                vec!["NVIDIA A".into(), "Test".into(), "0".into()],
+                vec!["NVIDIA B".into(), "Test".into(), "1".into()],
+            ],
+        );
+        assert!(screen.output.contains("\x1b[38;2;116;123;136mA"));
+        assert!(screen.output.contains("\x1b[38;2;255;255;255mB"));
+        assert!(screen.output.contains("\x1b[7;38;2;113;239;173m   1"));
     }
     #[test]
     fn model_load_and_width() {
