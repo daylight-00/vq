@@ -1,3 +1,10 @@
+[defaults]
+timeout = 15
+ssh_multiplex = true
+ssh_persist = 60
+cache_ttl = 0
+nvml = true
+
 [desktop]
 kind = "workstation"
 host = "local"

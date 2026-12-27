@@ -47,8 +47,9 @@ Section names are CLI targets. Each host defaults to its section name.
 Use an OpenSSH alias or `user@hostname` for remote access, or `host = local`
 to execute on this machine. Configure authentication in OpenSSH. Test
 `ssh -o BatchMode=yes my-login sinfo` to verify noninteractive access.
-Slurm hosts need sinfo with GresUsed, squeue and optionally sbatch.
-Workstations need nvidia-smi. Remote commands run in a POSIX-compatible shell.
+Slurm hosts need sinfo with GresUsed, tr and squeue. User summaries need
+scontrol and awk. Submissions require sbatch.
+Remote workstations need nvidia-smi. Remote commands run in a POSIX-compatible shell.
 
 Config lookup follows this order, starting with the highest priority.
 
@@ -105,6 +106,61 @@ utilization strictly below the configured limits. Defaults are 1024 MiB and
 
 If one host fails, the others still report results. In text mode errors go to stderr and
 the command exits with status 1.
+
+## Performance and freshness
+
+Queries run concurrently on a single-thread Tokio runtime with at most ten
+hosts in flight. By default vq waits for all results and groups the tables.
+Slurm probes trim padding and select allocation fields on the remote host.
+
+```sh
+vq --timing                 # per-host and total elapsed time on stderr
+vq -f --stream              # print a table for each host as it finishes
+vq --timeout 5              # override all host query deadlines for one run
+vq --no-mux                 # leave connection sharing to your SSH settings
+vq --cache-ttl 10           # reuse successful snapshots for ten seconds
+vq --cache-ttl 10 --refresh # fetch live data and update snapshots
+vq --cache-ttl 0            # bypass cache reads and writes
+```
+
+Use `--timing` with `--json` to keep stdout machine-readable. Timing labels
+identify the data source (ssh, nvml, local or cache) or an error. Streaming
+is for table output only. The default JSON result is one complete document.
+
+Options in `[defaults]` apply to every host. Host settings take precedence
+over defaults, and command-line overrides take precedence over both.
+All durations are in seconds.
+
+```toml
+[defaults]
+timeout = 15
+ssh_multiplex = true
+ssh_persist = 60
+cache_ttl = 0
+nvml = true
+
+[cluster]
+kind = "slurm"
+timeout = 8
+ssh_multiplex = false
+```
+
+- OpenSSH can reuse vq connections for 60 idle seconds. Sockets live in
+  `$XDG_RUNTIME_DIR/vq` with a fallback to the private vq cache directory.
+  Set `ssh_multiplex = false` or `ssh_persist = 0` to use ordinary SSH settings.
+  The SSH connection timeout is six seconds. The host deadline bounds the
+  query, with a two-second grace period before a forced kill.
+- Snapshots are **off by default**. Enabling them writes successful raw probe
+  results, including job or user metadata when requested, to
+  `$XDG_CACHE_HOME/vq` (default `~/.cache/vq`). Files have mode 0600 and
+  are keyed by destination and probe. Filters run again on each read.
+  Expired files are ignored and replaced on the next cached query.
+  Refresh before acting on availability or after changing SSH aliases.
+- Local workstations use the dynamically loaded NVIDIA Management Library
+  in a time-bounded helper. If the library or a required query is unavailable,
+  vq falls back to nvidia-smi. Set `nvml = false` to use nvidia-smi directly.
+- Job submission bypasses snapshots and vq-managed SSH sharing. It keeps
+  a separate 60-second deadline. Refresh any cached job view after submission.
 
 ## Submit an existing script
 
