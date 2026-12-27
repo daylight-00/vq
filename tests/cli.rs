@@ -196,3 +196,53 @@ esac
     let report: Value = serde_json::from_slice(&direct.stdout).unwrap();
     assert!(report["hosts"]["cluster"][0]["slurm_error"].is_null());
 }
+
+#[test]
+fn health_reports_failed_storage_and_keeps_last_success() {
+    let f = Fixture::new();
+    let dir = f.0.path();
+    let ping = dir.join("scontrol");
+    fs::write(&ping, "#!/bin/sh\necho 'Slurmctld(primary) is UP'\n").unwrap();
+    fs::set_permissions(ping, fs::Permissions::from_mode(0o700)).unwrap();
+    let storage = dir.join("storage with spaces");
+    fs::create_dir(&storage).unwrap();
+    fs::write(
+        dir.join("config.toml"),
+        format!("[fast]\nkind='slurm'\nstorage_path='{}'", storage.display()),
+    )
+    .unwrap();
+    assert!(f.run(&["--health"]).status.success());
+    fs::remove_dir(storage).unwrap();
+    let out = f.run(&["--health", "--json"]);
+    assert_eq!(out.status.code(), Some(1));
+    let data: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let row = &data["hosts"]["fast"][0];
+    assert_eq!(row["storage"], "FAILED");
+    assert_eq!(row["slurm"], "OK");
+    assert!(row["last_ok_s"].is_number());
+}
+#[test]
+fn identities_are_read_only() {
+    let f = Fixture::new();
+    assert_eq!(
+        f.run(&[
+            "--identity",
+            "demo",
+            "--submit",
+            "fast",
+            "--cwd",
+            ".",
+            "--",
+            "job.sh"
+        ])
+        .status
+        .code(),
+        Some(2)
+    );
+    assert!(
+        !f.run(&["fast", "--identity", "unlisted", "-j"])
+            .status
+            .success()
+    );
+    assert!(!f.0.path().join("calls").exists());
+}
