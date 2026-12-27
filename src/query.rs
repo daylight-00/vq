@@ -21,6 +21,61 @@ nvidia-smi --query-compute-apps=gpu_uuid,pid --format=csv,noheader";
 
 pub type Rows = Vec<Row>;
 pub async fn query(name: &str, h: &Host, args: &Cli) -> Result<(Rows, &'static str)> {
+    if let Kind::Slurm {
+        fallback_nodes,
+        fallback_via: Some(via),
+        fallback_timeout,
+        ..
+    } = &h.kind
+        && !fallback_nodes.is_empty()
+        && !args.jobs
+        && !args.users
+    {
+        let history = storage::cache(h.host.as_deref().unwrap_or(name), "last-sinfo-v1").ok();
+        if args.last_known {
+            let path = history.context("no snapshot directory")?;
+            let file = std::fs::File::open(path).context("no previous Slurm observation")?;
+            let age = file.metadata()?.modified()?.elapsed()?.as_secs();
+            let mut rows = parse(&std::io::read_to_string(file)?, h, args)?;
+            for row in &mut rows {
+                if let Row::Slurm { flags, .. } = row {
+                    flags.push(format!("STALE({age}s)"))
+                }
+            }
+            return Ok((rows, "offline"));
+        }
+        let reason = if args.direct {
+            None
+        } else {
+            match primary(name, h, args, history.as_deref()).await {
+                Ok(result) => return Ok(result),
+                Err(e) => {
+                    eprintln!(
+                        "{name}: Slurm unavailable ({e:#}), querying GPU telemetry via {via}"
+                    );
+                    Some(format!("{e:#}"))
+                }
+            }
+        };
+        let age = history
+            .and_then(|p| p.metadata().ok()?.modified().ok()?.elapsed().ok())
+            .map(|d| d.as_secs());
+        let timeout = args.timeout.or(*fallback_timeout).map_or(45, |n| n.get());
+        return crate::fallback::observe(via, fallback_nodes, h, args, timeout, age, reason).await;
+    }
+    ensure!(
+        !args.direct && !args.last_known,
+        "no direct monitoring route for {name}"
+    );
+    primary(name, h, args, None).await
+}
+
+async fn primary(
+    name: &str,
+    h: &Host,
+    args: &Cli,
+    history: Option<&std::path::Path>,
+) -> Result<(Rows, &'static str)> {
     let host = h.host.as_deref().unwrap_or(name);
     let command = match h.kind {
         Kind::Slurm { .. } if args.users => USERS,
@@ -64,6 +119,11 @@ pub async fn query(name: &str, h: &Host, args: &Cli) -> Result<(Rows, &'static s
         ("ssh", data.as_str())
     };
     let rows = parse(data, h, args)?;
+    if let Some(path) = history
+        && let Err(e) = storage::store(path, data)
+    {
+        eprintln!("{name}: cannot save last Slurm snapshot: {e}");
+    }
     if let Some(path) = cache
         && let Err(e) = storage::store(&path, data)
     {
@@ -99,7 +159,7 @@ fn parse(data: &str, h: &Host, args: &Cli) -> Result<Rows> {
                 })
             })
             .collect(),
-        Kind::Slurm { exclude } => slurm(data, exclude, args),
+        Kind::Slurm { exclude, .. } => slurm(data, exclude, args),
         Kind::Workstation {
             idle_memory_mib,
             idle_util_pct,
@@ -152,7 +212,7 @@ fn users(data: &str) -> Result<Rows> {
         .collect())
 }
 
-fn workstation(data: &str, mem: u64, percent: u64, args: &Cli) -> Result<Rows> {
+pub fn workstation(data: &str, mem: u64, percent: u64, args: &Cli) -> Result<Rows> {
     let (devices, apps) = data
         .split_once("---apps---")
         .context("missing GPU process list")?;

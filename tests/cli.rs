@@ -148,3 +148,51 @@ fn stream_reorders_completed_queries() {
         assert!(text.lines().nth(1).unwrap().starts_with(first));
     }
 }
+
+#[test]
+fn fallback_preserves_partial_results_and_keeps_history_separate() {
+    let f = Fixture::new();
+    let dir = f.0.path();
+    fs::write(
+        dir.join("config.toml"),
+        r#"
+[cluster]
+kind="slurm"
+fallback_via="bridge"
+fallback_nodes={n1="working",n2="bad"}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("ssh"),
+        r#"#!/bin/sh
+while [ "$1" != "--" ]; do shift; done
+case "$2" in
+bridge) case "$3" in
+  *working*) echo '0, A, RTX, 1, 24000, 0'; echo ---apps---;;
+  *) exit 8;;
+esac;;
+cluster) exec sh -c "$3";;
+esac
+"#,
+    )
+    .unwrap();
+    assert!(f.run(&["cluster"]).status.success());
+    fs::write(dir.join("sinfo"), "#!/bin/sh\nexit 9\n").unwrap();
+    let out = f.run(&["--json", "cluster"]);
+    assert_eq!(out.status.code(), Some(1));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let rows = &report["hosts"]["cluster"];
+    assert_eq!(rows[0]["kind"], "observation");
+    assert_eq!(rows[0]["devices"][0]["state"], "idle?");
+    assert!(rows[0]["slurm_error"].is_string());
+    assert!(rows[1]["error"].is_string());
+    assert!(rows[1]["devices"].as_array().unwrap().is_empty());
+    let offline = f.run(&["--last-known", "cluster"]);
+    assert!(offline.status.success());
+    assert!(String::from_utf8_lossy(&offline.stdout).contains("STALE("));
+    assert_eq!(f.run(&["--direct", "--jobs"]).status.code(), Some(2));
+    let direct = f.run(&["cluster", "--direct", "--json"]);
+    let report: Value = serde_json::from_slice(&direct.stdout).unwrap();
+    assert!(report["hosts"]["cluster"][0]["slurm_error"].is_null());
+}

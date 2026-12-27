@@ -27,6 +27,10 @@ pub enum Kind {
     Slurm {
         #[serde(default)]
         exclude: Vec<String>,
+        #[serde(default)]
+        fallback_nodes: IndexMap<String, String>,
+        fallback_via: Option<String>,
+        fallback_timeout: Option<std::num::NonZeroU32>,
     },
     Workstation {
         idle_memory_mib: Option<u64>,
@@ -90,6 +94,19 @@ fn legacy(input: &str) -> Result<Hosts> {
         for (key, value) in options {
             let key = key.to_ascii_lowercase();
             let v = match key.as_str() {
+                "fallback_nodes" => {
+                    let mut nodes = toml::Table::new();
+                    for pair in value.split_whitespace() {
+                        let (name, target) =
+                            pair.split_once('=').context("expected name=destination")?;
+                        ensure!(
+                            nodes.insert(name.to_owned(), target.into()).is_none(),
+                            "duplicate node"
+                        );
+                    }
+                    toml::Value::Table(nodes)
+                }
+                "fallback_timeout" => toml::Value::Integer(value.parse()?),
                 "exclude" => {
                     toml::Value::Array(value.split_whitespace().map(toml::Value::from).collect())
                 }
@@ -147,6 +164,29 @@ pub fn read(path: &Path) -> Result<Hosts> {
             !name.trim().is_empty() && !h.host.as_deref().unwrap_or(name).trim().is_empty(),
             "empty host"
         );
+        if let Kind::Slurm {
+            fallback_nodes,
+            fallback_via,
+            ..
+        } = &h.kind
+        {
+            ensure!(
+                fallback_nodes.is_empty()
+                    || fallback_via
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty()),
+                "fallback_via required for {name}"
+            );
+            for (label, target) in fallback_nodes {
+                ensure!(
+                    !label.is_empty()
+                        && !target.is_empty()
+                        && !target.starts_with('-')
+                        && !target.contains(char::is_whitespace),
+                    "invalid fallback node in {name}"
+                );
+            }
+        }
         if let Kind::Workstation {
             idle_util_pct: Some(n),
             ..
@@ -166,7 +206,7 @@ mod tests {
         let legacy = legacy("[cluster]\nkind=slurm\nexclude=a b").unwrap();
         let current: Hosts = toml::from_str("[cluster]\nkind='slurm'\nexclude=['a','b']").unwrap();
         for cfg in [legacy, current] {
-            let Kind::Slurm { exclude } = &cfg["cluster"].kind else {
+            let Kind::Slurm { exclude, .. } = &cfg["cluster"].kind else {
                 panic!()
             };
             assert_eq!(exclude, &["a", "b"]);

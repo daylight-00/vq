@@ -11,6 +11,13 @@ pub struct Allocation {
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum Row {
+    Observation {
+        node: String,
+        devices: Vec<Row>,
+        error: Option<String>,
+        slurm_error: Option<String>,
+        last_slurm_age_s: Option<u64>,
+    },
     Slurm {
         partition: String,
         node: Option<String>,
@@ -46,6 +53,7 @@ pub enum Row {
 impl Row {
     pub fn cells(&self) -> Vec<String> {
         match self {
+            Self::Observation { .. } => unreachable!("observations are rendered per device"),
             Self::Slurm {
                 partition,
                 node,

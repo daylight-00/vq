@@ -162,6 +162,44 @@ ssh_multiplex = false
 - Job submission bypasses snapshots and vq-managed SSH sharing. It keeps
   a separate 60-second deadline. Refresh any cached job view after submission.
 
+## Monitor GPUs during controller outages
+
+For a Slurm host with an independently authorized monitoring route, configure
+a gateway and explicit SSH destinations reachable from that gateway.
+
+```toml
+[cluster]
+kind = "slurm"
+host = "login"
+fallback_via = "monitor-gateway"
+fallback_timeout = 45
+fallback_nodes = { node01 = "observer@worker01", node02 = "observer@worker02" }
+```
+
+The gateway must already have noninteractive access and verified host keys
+for each destination. Only a fixed nvidia-smi probe runs on the workers.
+Use this option only for accounts with standing permission to monitor.
+
+```sh
+vq cluster                # try Slurm first, then query devices on failure
+vq cluster --direct       # bypass Slurm and query live GPU telemetry
+vq cluster --direct -f    # show potentially idle cards
+vq cluster --last-known   # read the last successful Slurm snapshot offline
+```
+
+Direct observations show physical device usage. An idle card may still be
+allocated. The gateway queries up to eight nodes concurrently with a separate
+deadline per node. A CLI timeout overrides both the primary and fallback
+deadlines. Unreachable nodes appear as UNKNOWN. Automatic fallback and
+partial failures exit with status 1 while preserving available observations.
+JSON observation rows contain node, devices, error, slurm_error and
+last_slurm_age_s. Job lists, user summaries and submissions never fall back.
+
+Enabling this route saves the most recent successful live sinfo result in
+the private cache directory even with TTL reuse disabled. Only --last-known
+reads it as offline data, marked STALE with age in seconds. There is no
+background polling.
+
 ## Submit an existing script
 
 ```sh

@@ -1,4 +1,5 @@
 mod config;
+mod fallback;
 mod nvml;
 mod query;
 mod row;
@@ -19,6 +20,12 @@ use std::{
 #[derive(Parser, Default)]
 #[command(version, about)]
 struct Cli {
+    /// Read the last Slurm resource snapshot offline
+    #[arg(long,conflicts_with_all=["mode","direct","refresh"])]
+    last_known: bool,
+    /// Read GPU telemetry through configured fallback routes (no Slurm)
+    #[arg(long, conflicts_with = "mode")]
+    direct: bool,
     /// Print per-host and total wall time to stderr
     #[arg(long,conflicts_with_all=["init","submit"])]
     timing: bool,
@@ -156,6 +163,12 @@ async fn execute(mut args: Cli) -> Result<ExitCode> {
         let h = hosts
             .get(name)
             .with_context(|| format!("unknown host {name}"))?;
+        if (args.direct || args.last_known)
+            && args.targets.is_empty()
+            && !matches!(&h.kind,Kind::Slurm{fallback_nodes,..} if !fallback_nodes.is_empty())
+        {
+            continue;
+        }
         if !(args.jobs || args.users) || matches!(h.kind, Kind::Slurm { .. }) {
             selected.insert(name, h);
         }
@@ -184,7 +197,18 @@ async fn execute(mut args: Cli) -> Result<ExitCode> {
                 elapsed.as_secs_f64() * 1000.0
             );
         }
-        failed |= result.is_err();
+        failed |= result.as_ref().map_or(true, |(rows, _)| {
+            rows.iter().any(|row| {
+                matches!(
+                    row,
+                    row::Row::Observation { error: Some(_), .. }
+                        | row::Row::Observation {
+                            slurm_error: Some(_),
+                            ..
+                        }
+                )
+            })
+        });
         let rows = result.map(|(rows, _)| rows);
         if args.stream {
             if rows.as_ref().is_ok_and(Vec::is_empty) {
@@ -250,6 +274,10 @@ fn render(
         writeln!(out)?;
         return Ok(());
     }
+    if args.last_known {
+        writeln!(out, "LAST KNOWN SLURM SNAPSHOT  (offline, not current)")?;
+    }
+    let mut observed = vec![];
     let mut clusters = vec![];
     let mut stations = vec![];
     let mut status = ExitCode::SUCCESS;
@@ -265,7 +293,45 @@ fn render(
                 } else {
                     &mut stations
                 };
+                let mut first = true;
                 for row in rows {
+                    if let row::Row::Observation {
+                        node,
+                        devices,
+                        error,
+                        last_slurm_age_s,
+                        ..
+                    } = row
+                    {
+                        let label = format!("{name}/{node}");
+                        if first && let Some(age) = last_slurm_age_s {
+                            eprintln!("{name}: last successful Slurm observation {age}s ago");
+                        }
+                        first = false;
+                        if devices.is_empty() {
+                            let state = if let Some(e) = error {
+                                eprintln!("{label}: {e}");
+                                "UNKNOWN"
+                            } else {
+                                "no matches"
+                            };
+                            observed.push(vec![
+                                label,
+                                "-".into(),
+                                "-".into(),
+                                state.into(),
+                                "-".into(),
+                                "-".into(),
+                            ]);
+                        } else {
+                            for d in devices {
+                                let mut fields = d.cells();
+                                fields.insert(0, label.clone());
+                                observed.push(fields);
+                            }
+                        }
+                        continue;
+                    }
                     let mut cells = row.cells();
                     cells.insert(0, name.clone());
                     dest.push(cells)
@@ -273,7 +339,11 @@ fn render(
             }
         }
     }
-    if clusters.is_empty() && stations.is_empty() && status == ExitCode::SUCCESS {
+    if observed.is_empty()
+        && clusters.is_empty()
+        && stations.is_empty()
+        && status == ExitCode::SUCCESS
+    {
         if args.jobs || args.users {
             writeln!(out, "No active jobs")?
         } else if args.free || args.count.is_some() {
@@ -326,6 +396,21 @@ fn render(
             &mut out,
             &["HOST", "ID", "GPU", "STATE", "VRAM MiB USED/TOT", "UTIL"],
             stations,
+        )?;
+    }
+    if !observed.is_empty() {
+        writeln!(out, "LIVE GPU TELEMETRY  (Slurm allocation unknown)")?;
+        table(
+            &mut out,
+            &[
+                "HOST/NODE",
+                "ID",
+                "GPU",
+                "STATE",
+                "VRAM MiB USED/TOT",
+                "UTIL",
+            ],
+            observed,
         )?;
     }
     Ok(())
