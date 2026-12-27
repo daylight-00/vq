@@ -31,8 +31,13 @@ type Rank = (usize, Reverse<u64>, Reverse<u32>);
 
 #[derive(Default)]
 pub struct Ordering {
-    gpu: HashMap<String, Rank>,
-    cpu: HashMap<String, Rank>,
+    gpu: HashMap<String, Model>,
+    cpu: HashMap<String, Model>,
+}
+
+struct Model {
+    arch: String,
+    rank: Rank,
 }
 
 impl Ordering {
@@ -60,7 +65,10 @@ impl Ordering {
                     .gpu
                     .insert(
                         name.to_lowercase(),
-                        (tier, Reverse(g.sm.into()), Reverse(g.vram_gb))
+                        Model {
+                            arch: g.arch,
+                            rank: (tier, Reverse(g.sm.into()), Reverse(g.vram_gb))
+                        }
                     )
                     .is_none(),
                 "duplicate GPU {name}"
@@ -77,7 +85,10 @@ impl Ordering {
                     .cpu
                     .insert(
                         name.to_lowercase(),
-                        (tier, Reverse(c.cores.into()), Reverse(c.base_mhz))
+                        Model {
+                            arch: c.arch,
+                            rank: (tier, Reverse(c.cores.into()), Reverse(c.base_mhz))
+                        }
                     )
                     .is_none(),
                 "duplicate CPU {name}"
@@ -86,18 +97,28 @@ impl Ordering {
         Ok(ranks)
     }
 
-    pub fn key(&self, resource: &str, model: &str, free: u64) -> (Rank, String) {
-        let ranks = if resource == "GPU" {
+    fn models(&self, resource: &str) -> &HashMap<String, Model> {
+        if resource == "GPU" {
             &self.gpu
         } else {
             &self.cpu
-        };
+        }
+    }
+
+    pub fn architecture(&self, resource: &str, normalized_name: &str) -> Option<String> {
+        self.models(resource)
+            .get(normalized_name)
+            .map(|m| m.arch.clone())
+    }
+
+    pub fn key(&self, resource: &str, model: &str, free: u64) -> (Rank, String) {
+        let ranks = self.models(resource);
         if ranks.is_empty() {
             return ((0, Reverse(free), Reverse(0)), model.to_owned());
         }
         let name = model.to_lowercase();
         let unknown = name.starts_with('?') || name.starts_with("gpu (");
-        let rank = ranks.get(&name).copied().unwrap_or((
+        let rank = ranks.get(&name).map(|m| m.rank).unwrap_or((
             if unknown { usize::MAX } else { usize::MAX - 1 },
             Reverse(0),
             Reverse(0),
@@ -127,6 +148,9 @@ z = { arch="one", cores=8, base_mhz=1000 }
 "#,
         )
         .unwrap();
+        assert_eq!(order.architecture("GPU", "a").as_deref(), Some("new"));
+        assert_eq!(order.architecture("CPU", "y").as_deref(), Some("two"));
+        assert_eq!(order.architecture("CPU", "unknown"), None);
         let mut gpu = ["? unknown", "extra", "A", "d", "c", "b"];
         gpu.sort_by_key(|m| order.key("GPU", m, if *m == "c" { 0 } else { 9 }));
         assert_eq!(gpu, ["c", "b", "A", "d", "extra", "? unknown"]);

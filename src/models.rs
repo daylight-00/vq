@@ -273,6 +273,7 @@ fn idle_threads(start: &str, end: &str, n: u64) -> Result<u64> {
 struct Group {
     resource: &'static str,
     model: String,
+    arch: Option<String>,
     free: u64,
     total: u64,
     blocked: u64,
@@ -306,7 +307,8 @@ fn aggregate(args: &Cli, items: Vec<(String, Device)>) -> Vec<Group> {
         };
         let group = groups
             .entry((d.resource, label.to_lowercase(), d.estimated))
-            .or_insert_with(|| Group {
+            .or_insert_with_key(|key| Group {
+                arch: args.ordering.architecture(d.resource, &key.1),
                 resource: d.resource,
                 model: label,
                 estimated: d.estimated,
@@ -429,10 +431,11 @@ pub fn render(
                 continue;
             }
             let mut body = vec![];
-            let mut headers = vec!["MODEL", "FREE", "TOTAL", "OFF", "MAX", "WHERE"];
+            let mut headers = vec!["MODEL", "ARCH", "FREE", "TOTAL", "OFF", "MAX", "WHERE"];
             if args.nodes {
                 headers = vec![
                     "MODEL",
+                    "ARCH",
                     "HOST/NODE",
                     "PARTITION",
                     "FREE",
@@ -453,6 +456,7 @@ pub fn render(
                         }
                         body.push(vec![
                             g.model.clone(),
+                            g.arch.as_deref().unwrap_or("?").to_owned(),
                             name.clone(),
                             l.partition.clone(),
                             l.free.to_string(),
@@ -480,6 +484,7 @@ pub fn render(
                         .join(" ");
                     body.push(vec![
                         g.model.clone(),
+                        g.arch.as_deref().unwrap_or("?").to_owned(),
                         g.free.to_string(),
                         g.total.to_string(),
                         g.blocked.to_string(),

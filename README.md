@@ -167,8 +167,8 @@ vq -m --json               # models and errors, with per-node locations
 
 ```text
 GPU  Slurm  4/16 cards free
-MODEL           FREE  TOTAL  OFF  MAX  WHERE
-A100 PCIe 80GB     4     16    0    2  east/train×2 west/batch×2
+MODEL                  ARCH    FREE  TOTAL  OFF  MAX  WHERE
+NVIDIA A100 PCIe 80GB  Ampere     4     16    0    2  east/train×2 west/batch×2
 ```
 
 Here no single node can supply four cards. MAX is the largest free count
@@ -241,6 +241,10 @@ cpu_arch = [["Genoa", "Sapphire Rapids"], ["Rome"]]
 [cpu]
 "AMD EPYC 7542" = { arch="Rome", cores=32, base_mhz=2900 }
 ```
+
+Both `-m` and `-mn` display the configured GPU architecture or CPU
+microarchitecture in `ARCH`. Unlisted models show `?` and JSON reports
+`"arch": null`. No remote lookup is needed.
 
 Earlier architecture tiers come first. Within a tier GPUs sort by descending
 SM count then nominal VRAM. CPUs sort by descending physical cores per
