@@ -143,6 +143,60 @@ utilization strictly below the configured limits. Defaults are 1024 MiB and
 If one host fails, the others still report results. In text mode errors go to stderr and
 the command exits with status 1.
 
+## Availability by hardware model
+
+```sh
+vq -m                      # group CPU and GPU models across hosts
+vq -mf                     # models with free capacity
+vq -mn                     # individual nodes, CPU topology and configured RAM
+vq -m --cpu epyc           # match a CPU model substring
+vq -m --cpus               # CPU inventory only
+vq -m --gpus               # GPU inventory only
+vq -m -g a100 -c 4         # four free cards of the same model on one machine
+vq -m --json               # models and errors, with per-node locations
+```
+
+```text
+GPU  Slurm  4/16 cards free
+MODEL           FREE  TOTAL  OFF  MAX  WHERE
+A100 PCIe 80GB     4     16    0    2  east/train×2 west/batch×2
+```
+
+Here no single node can supply four cards. MAX is the largest free count
+on one node. OFF counts unallocated units excluded by node state or lack
+of CPU capacity. WHERE shows free counts by host and partition. Shared
+nodes count once. Filters change the scope of totals. With -f, totals cover
+the displayed models, including their busy nodes. The count filter selects
+qualifying nodes before summing.
+
+Slurm reports GPU resource labels and may omit CPU model names. Supply
+verified mappings per host in your private configuration. For CPUs the
+lookup order is node, @partition, then *. For GPUs use the Slurm GRES type
+or the workstation model without the NVIDIA prefix. Use identical display
+names to merge equivalent hardware across clusters, and distinct names
+for cards that differ in memory or interconnect.
+
+```toml
+[east]
+kind = "slurm"
+cpu_models = { n01 = "AMD EPYC 7542", "@train" = "AMD EPYC 9354" }
+gpu_models = { a100 = "A100 PCIe 80GB" }
+```
+
+In a legacy INI section, use `cpu_models = n01:AMD EPYC 7542 | @train:AMD EPYC 9354`.
+Missing CPU names are marked ? with host-specific topology and feature labels.
+A topology such as 2×32C/2T means two sockets, 32 cores per socket and two
+threads per core. RAM is Slurm RealMemory, rounded down to GiB. CPU totals
+use CPUEfctv where available and CPUTot otherwise. Free capacity does not
+guarantee immediate scheduling or permission to submit CPU-only work.
+
+Linux workstations use /proc/cpuinfo, a 200 ms /proc/stat sample and
+nvidia-smi. The CPU estimate is the idle fraction times online logical CPUs,
+rounded down. GPU labels include approximate memory unless overridden.
+Estimates stay separate from scheduler allocations. A configured fallback
+can provide estimated GPU counts during outages. CPU counts require the
+controller. Cross-host grouping cannot be combined with --stream.
+
 ## Identities, ownership and policy
 
 A cluster can have multiple monitored Slurm usernames. All queries use the

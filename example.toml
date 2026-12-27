@@ -17,3 +17,5 @@ idle_util_pct = 10
 # exclude = ["maintenance", "debug"]
 # users = ["alice", "researcher"]
 # storage_path = "/shared"
+# cpu_models = { n01 = "AMD EPYC 7542", "@train" = "AMD EPYC 9354" }
+# gpu_models = { a100 = "A100 PCIe 80GB" }
