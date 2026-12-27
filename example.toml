@@ -1,0 +1,10 @@
+[desktop]
+kind = "workstation"
+host = "local"
+idle_memory_mib = 1024
+idle_util_pct = 10
+
+# [cluster]
+# kind = "slurm"
+# host = "my-login"
+# exclude = ["maintenance", "debug"]

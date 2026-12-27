@@ -1,0 +1,14 @@
+*.ini
+.env
+.env.*
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.ruff_cache/
+.pytest_cache/
+/target/
+*.toml.local
+config.toml
