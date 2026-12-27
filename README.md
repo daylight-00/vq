@@ -5,13 +5,47 @@ from one terminal. Query multiple hosts in parallel, check your Slurm jobs, or
 submit an existing batch script over SSH.
 
 ```text
-$ vq -f
-HOST     PARTITION  GPU FREE/TOTAL  CPU ALLOC/TOT  FREE BY NODE / FLAGS
-cluster  batch      a100 3/8        40/128         node01=1 node02=2
+$ vq
+▎cluster  GPU 5/8  ━━━━━━━━····  3 free  ───────────────────────────────
+PARTITION  MODEL  LOAD    USED  FREE     CPU  FREE ON / FLAGS
+batch      a100   ━━━━··   5/8     3  40/128  node01×1 node02×2
 
-HOST     ID  GPU       STATE  VRAM MiB USED/TOT  UTIL
-desktop  0   RTX 4090  idle?  240/24564          1%
+▎desktop  1/1 possibly idle  ───────────────────────────────────────────
+ID  MODEL     STATE   VRAM MiB  UTIL  GPU USE
+ 0  RTX 4090  idle?  240/24564    1%  ··········
 ```
+
+## Terminal views
+
+Interactive terminals use a width-aware layout. For Slurm, ━ means allocated,
+· means available and × means blocked. Charts are rounded. The numbers next
+to them give exact counts. CPU counts show allocated / total logical CPUs.
+Workstation bars show measured memory use and utilization. Filtered headers
+summarize only the rows shown.
+
+- `vq -n` expands partitions into a node tree.
+- `vq -j` groups jobs by state. Terminals at least 100 columns wide also
+  show CPU count, GRES and priority. Account appears at 108 columns.
+- `vq -u` marks monitored users with ★ and shows GPUs per node. Jobs
+  spanning multiple nodes appear once under multi. Wide matrices split
+  into pages with the same user totals. Only nodes with visible running
+  GPU jobs appear. Each page's Total row covers all displayed users.
+
+```text
+$ vq -u cluster
+▎cluster  5 GPUs   3 mine   1 pending   ★ yours  ───────────────
+USER     RUN  PD  CPU  GPU  node01  node02
+★ alice    1   0   24    3       3       ·
+bob        1   1   16    2       ·       2
+Total      2   1   40    5       3       2
+```
+
+Pipes and redirected files default to plain tables. Use `--plain` for
+those tables in a terminal, `--pretty` to force the terminal layout in a
+pipe, or `--width 100` to choose a width (32–512 columns). For example,
+`watch -n 30 'vq --pretty -f'` refreshes the filtered overview.
+`NO_COLOR=1` keeps the layout without ANSI colors. JSON stays independent
+of terminal width and styling.
 
 ## Quick start
 
@@ -78,7 +112,7 @@ vq -f --json               # machine-readable results
 The model filter (`-g`) matches a case-insensitive substring. The count
 filter (`-c`) checks free cards on each machine before grouping. It can
 combine models unless you specify a model filter. Use `-n` for node names.
-Set `NO_COLOR=1` to disable colored headings in interactive terminals.
+
 
 The user summary uses visible running and pending job records from
 `scontrol show job -o`. CPU and GPU usage count running records only.
