@@ -17,6 +17,7 @@ pub struct Host {
     pub ssh_persist: Option<u32>,
     pub cache_ttl: Option<u64>,
     pub nvml: Option<bool>,
+    pub storage_path: Option<String>,
     #[serde(flatten)]
     pub kind: Kind,
 }
@@ -27,6 +28,8 @@ pub enum Kind {
     Slurm {
         #[serde(default)]
         exclude: Vec<String>,
+        #[serde(default)]
+        users: Vec<String>,
         #[serde(default)]
         fallback_nodes: IndexMap<String, String>,
         fallback_via: Option<String>,
@@ -107,7 +110,7 @@ fn legacy(input: &str) -> Result<Hosts> {
                     toml::Value::Table(nodes)
                 }
                 "fallback_timeout" => toml::Value::Integer(value.parse()?),
-                "exclude" => {
+                "users" | "exclude" => {
                     toml::Value::Array(value.split_whitespace().map(toml::Value::from).collect())
                 }
                 "ssh_multiplex" | "nvml" => toml::Value::Boolean(value.parse()?),
@@ -164,6 +167,23 @@ pub fn read(path: &Path) -> Result<Hosts> {
             !name.trim().is_empty() && !h.host.as_deref().unwrap_or(name).trim().is_empty(),
             "empty host"
         );
+        if let Some(path) = &h.storage_path {
+            ensure!(
+                path.starts_with('/'),
+                "storage_path for {name} must be absolute"
+            );
+        }
+        if let Kind::Slurm { users, .. } = &h.kind {
+            for user in users {
+                ensure!(
+                    !user.is_empty()
+                        && user
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || b"_-.@".contains(&c)),
+                    "invalid username for {name}"
+                );
+            }
+        }
         if let Kind::Slurm {
             fallback_nodes,
             fallback_via,

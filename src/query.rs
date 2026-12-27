@@ -7,13 +7,7 @@ use crate::{storage, transport};
 use anyhow::{Context, Result, ensure};
 use indexmap::IndexMap;
 
-const SLURM: &str = "out=$(sinfo -Nh -O NodeList:64,Partition:64,Available:16,StateLong:32,CPUsState:32,Gres:512,GresUsed:1024) || exit $?; printf '%s\\n' \"$out\" | tr -s ' '";
-const USERS: &str = r#"out=$(scontrol show job -o) || exit $?
-printf '%s\n' "$out" | awk '/ JobState=RUNNING / {
-  for(i=1;i<=NF;i++) if($i~/^(UserId|JobState|NumCPUs|AllocTRES|TRES)=/) printf "%s ",$i
-  print ""
-}'"#;
-const JOBS: &str = r#"squeue -h -u "$(id -un)" -o '%i|%P|%t|%M|%R|%j'"#;
+pub const SLURM: &str = "out=$(sinfo -Nh -O NodeList:64,Partition:64,Available:16,StateLong:32,CPUsState:32,Gres:512,GresUsed:1024) || exit $?; printf '%s\\n' \"$out\" | tr -s ' '";
 pub const GPU: &str = "set -e
 nvidia-smi --query-gpu=index,uuid,name,memory.used,memory.total,utilization.gpu --format=csv,noheader,nounits
 echo ---apps---
@@ -21,6 +15,12 @@ nvidia-smi --query-compute-apps=gpu_uuid,pid --format=csv,noheader";
 
 pub type Rows = Vec<Row>;
 pub async fn query(name: &str, h: &Host, args: &Cli) -> Result<(Rows, &'static str)> {
+    if args.health {
+        return crate::health::check(name, h, args).await;
+    }
+    if args.users || args.jobs || args.limits || args.qos || args.all {
+        return primary(name, h, args, None).await;
+    }
     if let Kind::Slurm {
         fallback_nodes,
         fallback_via: Some(via),
@@ -28,8 +28,6 @@ pub async fn query(name: &str, h: &Host, args: &Cli) -> Result<(Rows, &'static s
         ..
     } = &h.kind
         && !fallback_nodes.is_empty()
-        && !args.jobs
-        && !args.users
     {
         let history = storage::cache(h.host.as_deref().unwrap_or(name), "last-sinfo-v1").ok();
         if args.last_known {
@@ -77,9 +75,14 @@ async fn primary(
     history: Option<&std::path::Path>,
 ) -> Result<(Rows, &'static str)> {
     let host = h.host.as_deref().unwrap_or(name);
-    let command = match h.kind {
-        Kind::Slurm { .. } if args.users => USERS,
-        Kind::Slurm { .. } if args.jobs => JOBS,
+    let policy;
+    let command = match &h.kind {
+        Kind::Slurm { users, .. }
+            if args.users || args.jobs || args.limits || args.qos || args.all =>
+        {
+            policy = crate::policy::command(users, args);
+            policy.as_str()
+        }
         Kind::Slurm { .. } => SLURM,
         Kind::Workstation { .. } => GPU,
     };
@@ -132,7 +135,9 @@ async fn primary(
     Ok((rows, source))
 }
 
-fn fields<'a, const N: usize>(mut values: impl Iterator<Item = &'a str>) -> Result<[&'a str; N]> {
+pub fn fields<'a, const N: usize>(
+    mut values: impl Iterator<Item = &'a str>,
+) -> Result<[&'a str; N]> {
     let mut items = [""; N];
     for slot in &mut items {
         *slot = values.next().context("missing field")?
@@ -143,22 +148,11 @@ fn fields<'a, const N: usize>(mut values: impl Iterator<Item = &'a str>) -> Resu
 
 fn parse(data: &str, h: &Host, args: &Cli) -> Result<Rows> {
     match &h.kind {
-        Kind::Slurm { .. } if args.users => users(data),
-        Kind::Slurm { .. } if args.jobs => data
-            .lines()
-            .map(|line| {
-                let [id, partition, state, elapsed, node_or_reason, name] =
-                    fields(line.splitn(6, '|')).context("unexpected squeue output")?;
-                Ok(Row::Job {
-                    id: id.into(),
-                    partition: partition.into(),
-                    state: state.into(),
-                    elapsed: elapsed.into(),
-                    node_or_reason: node_or_reason.into(),
-                    name: name.into(),
-                })
-            })
-            .collect(),
+        Kind::Slurm { exclude, .. }
+            if args.users || args.jobs || args.limits || args.qos || args.all =>
+        {
+            crate::policy::parse(data, exclude, args)
+        }
         Kind::Slurm { exclude, .. } => slurm(data, exclude, args),
         Kind::Workstation {
             idle_memory_mib,
@@ -170,46 +164,6 @@ fn parse(data: &str, h: &Host, args: &Cli) -> Result<Rows> {
             args,
         ),
     }
-}
-
-fn users(data: &str) -> Result<Rows> {
-    let mut totals = IndexMap::new();
-    for line in data.lines() {
-        let field = |key: &str| line.split_whitespace().find_map(|s| s.strip_prefix(key));
-        if field("JobState=") != Some("RUNNING") {
-            continue;
-        }
-        let user = field("UserId=")
-            .context("missing user")?
-            .split('(')
-            .next()
-            .unwrap();
-        let tres = field("AllocTRES=")
-            .or_else(|| field("TRES="))
-            .context("missing allocation")?;
-        let gpu = tres
-            .split(',')
-            .find_map(|s| s.strip_prefix("gres/gpu="))
-            .unwrap_or("0")
-            .parse::<u64>()?;
-        let cpu = field("NumCPUs=")
-            .context("missing CPU count")?
-            .parse::<u64>()?;
-        let (jobs, cpus, gpus) = totals.entry(user).or_insert((0, 0, 0));
-        *jobs += 1;
-        *cpus += cpu;
-        *gpus += gpu;
-    }
-    totals.sort_by(|a, x, b, y| y.2.cmp(&x.2).then(y.1.cmp(&x.1)).then(a.cmp(b)));
-    Ok(totals
-        .into_iter()
-        .map(|(user, (jobs, cpus, gpus))| Row::User {
-            user: user.into(),
-            jobs,
-            cpus,
-            gpus,
-        })
-        .collect())
 }
 
 pub fn workstation(data: &str, mem: u64, percent: u64, args: &Cli) -> Result<Rows> {
@@ -280,7 +234,7 @@ struct Group {
     flags: Vec<String>,
 }
 
-fn slurm(data: &str, exclude: &[String], args: &Cli) -> Result<Rows> {
+pub fn slurm(data: &str, exclude: &[String], args: &Cli) -> Result<Rows> {
     let mut nodes = IndexMap::new();
     for line in data.lines() {
         let [name, part, avail, state, cpus, gres, used] =
@@ -346,6 +300,7 @@ fn slurm(data: &str, exclude: &[String], args: &Cli) -> Result<Rows> {
         for (model, size, free) in matching {
             let entry = group.models.entry(model.to_owned()).or_default();
             entry.total += size;
+            entry.allocated += busy.get(model).copied().unwrap_or_default();
             entry.free += free;
             if free > 0 {
                 entry.by_node.insert(name.to_owned(), free);
@@ -517,7 +472,19 @@ mod tests {
             "JobState=RUNNING UserId=demo(1) NumCPUs=4 AllocTRES=cpu=4,gres/gpu=2,gres/gpu:a=2
 JobState=PENDING UserId=demo(1) NumCPUs=8
 JobState=RUNNING UserId=demo(1) NumCPUs=2 TRES=cpu=2";
-        assert_eq!(users(input).unwrap()[0].cells(), ["demo", "2", "6", "2"]);
+        assert_eq!(
+            crate::policy::parse(
+                &format!("demo\n{input}"),
+                &[],
+                &Cli {
+                    users: true,
+                    ..Default::default()
+                }
+            )
+            .unwrap()[0]
+                .cells(),
+            ["demo", "2", "1", "6", "2"]
+        );
     }
     #[test]
     fn workstation_requires_enough_idle_cards() {

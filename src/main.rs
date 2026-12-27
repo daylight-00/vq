@@ -1,6 +1,8 @@
 mod config;
 mod fallback;
+mod health;
 mod nvml;
+mod policy;
 mod query;
 mod row;
 mod storage;
@@ -20,6 +22,24 @@ use std::{
 #[derive(Parser, Default)]
 #[command(version, about)]
 struct Cli {
+    /// Show GPU capacity and ownership per partition
+    #[arg(short, long, group = "mode")]
+    all: bool,
+    /// Show running GPU allocations by partition and QoS
+    #[arg(short, long, group = "mode")]
+    qos: bool,
+    /// Report association and QoS limits for configured identities
+    #[arg(long, group = "mode")]
+    limits: bool,
+    /// Probe connectivity, scheduler or GPU, and configured storage
+    #[arg(long, group = "mode")]
+    health: bool,
+    /// Filter user and QoS summaries to configured identities
+    #[arg(long,conflicts_with_all=["init","health","submit","direct","last_known","free","nodes","gpu","count"])]
+    mine: bool,
+    /// Focus on one configured identity without switching SSH credentials
+    #[arg(long,conflicts_with_all=["init","health","submit","direct","last_known","free","nodes","gpu","count"])]
+    identity: Option<String>,
     /// Read the last Slurm resource snapshot offline
     #[arg(long,conflicts_with_all=["mode","direct","refresh"])]
     last_known: bool,
@@ -134,6 +154,12 @@ fn submit_command(dir: &str, args: &[String]) -> String {
 
 async fn execute(mut args: Cli) -> Result<ExitCode> {
     let start = Instant::now();
+    if args.identity.is_some() {
+        args.mine = true;
+    }
+    if args.mine && !(args.jobs || args.all || args.qos || args.limits) {
+        args.users = true;
+    }
     let path = config::path(args.config.take())?;
     if args.init {
         config::init(&path).with_context(|| format!("cannot create {}", path.display()))?;
@@ -169,7 +195,18 @@ async fn execute(mut args: Cli) -> Result<ExitCode> {
         {
             continue;
         }
-        if !(args.jobs || args.users) || matches!(h.kind, Kind::Slurm { .. }) {
+        if let Some(user) = &args.identity
+            && !matches!(&h.kind,Kind::Slurm{users,..} if users.contains(user))
+        {
+            ensure!(
+                args.targets.is_empty(),
+                "identity {user} is not configured on {name}"
+            );
+            continue;
+        }
+        if !(args.jobs || args.users || args.all || args.qos || args.limits)
+            || matches!(h.kind, Kind::Slurm { .. })
+        {
             selected.insert(name, h);
         }
     }
@@ -201,7 +238,8 @@ async fn execute(mut args: Cli) -> Result<ExitCode> {
             rows.iter().any(|row| {
                 matches!(
                     row,
-                    row::Row::Observation { error: Some(_), .. }
+                    row::Row::Health { healthy: false, .. }
+                        | row::Row::Observation { error: Some(_), .. }
                         | row::Row::Observation {
                             slurm_error: Some(_),
                             ..
@@ -288,7 +326,7 @@ fn render(
                 status = ExitCode::FAILURE
             }
             Ok(rows) => {
-                let dest = if matches!(h.kind, Kind::Slurm { .. }) {
+                let dest = if args.health || matches!(h.kind, Kind::Slurm { .. }) {
                     &mut clusters
                 } else {
                     &mut stations
@@ -352,10 +390,63 @@ fn render(
             writeln!(out, "No matching GPUs")?
         }
     }
-    if args.users {
+    if args.health {
         table(
             &mut out,
-            &["HOST", "USER", "JOBS", "CPUS", "GPUS"],
+            &[
+                "HOST", "ACCESS", "SLURM", "GPU", "STORAGE", "LAST OK", "STATUS",
+            ],
+            clusters,
+        )?;
+    } else if args.all || args.qos {
+        let headers = [
+            "HOST",
+            "PARTITION",
+            "GPU MODELS",
+            "FREE",
+            "MINE",
+            "OTHER",
+            "BLOCKED",
+            "TOTAL",
+            "QOS (GPU)",
+        ];
+        if !args.qos {
+            for row in &mut clusters {
+                row.pop();
+            }
+        }
+        table(
+            &mut out,
+            if args.qos {
+                &headers[..]
+            } else {
+                &headers[..headers.len() - 1]
+            },
+            clusters,
+        )?;
+    } else if args.limits {
+        table(
+            &mut out,
+            &[
+                "HOST",
+                "USER",
+                "SCOPE",
+                "NAME",
+                "PARTITION",
+                "GPU",
+                "RUN/MAX",
+                "SUBMIT MAX",
+                "LICENSES USED",
+                "TRES/USER OR GROUP",
+                "TRES/JOB",
+                "ALLOWED QOS",
+            ],
+            clusters,
+        )?;
+    } else if args.users {
+        table(
+            &mut out,
+            &["HOST", "USER", "RUN", "PEND", "CPUS", "GPUS"],
             clusters,
         )?;
     } else if args.jobs {
@@ -363,6 +454,9 @@ fn render(
             &mut out,
             &[
                 "HOST",
+                "USER",
+                "ACCOUNT",
+                "QOS",
                 "JOBID",
                 "PARTITION",
                 "ST",
