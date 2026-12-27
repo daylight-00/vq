@@ -5,7 +5,7 @@ from one terminal. Query multiple hosts in parallel, check your Slurm jobs, or
 submit an existing batch script over SSH.
 
 ```text
-$ vq
+$ vq --gpu-cpus
 ▎cluster  GPU 5/8  ━━━━━━━━····  3 free  ───────────────────────────────
 PARTITION  MODEL  LOAD    USED  FREE     CPU  FREE ON / FLAGS
 batch      a100   ━━━━··   5/8     3  40/128  node01×1 node02×2
@@ -20,6 +20,12 @@ ID  MODEL     STATE   VRAM MiB  UTIL  GPU USE
 Interactive terminals use a width-aware layout. For Slurm, ━ means allocated,
 · means available and × means blocked. Charts are rounded. The numbers next
 to them give exact counts. CPU counts show allocated / total logical CPUs.
+By default CPU capacity includes only Slurm nodes with no configured GPU
+GRES, even in mixed partitions. Use `--gpu-cpus` to include GPU nodes.
+In the standard JSON view, excluded CPUs contribute zero to both counts.
+GPU availability still checks idle CPUs on each node. Job and user views
+always include all allocated CPUs.
+
 Workstation bars show measured memory use and utilization. Filtered headers
 summarize only the rows shown.
 
@@ -150,7 +156,10 @@ vq -m                      # group CPU and GPU models across hosts
 vq -mf                     # models with free capacity
 vq -mn                     # individual nodes, CPU topology and configured RAM
 vq -m --cpu epyc           # match a CPU model substring
-vq -m --cpus               # CPU inventory only
+vq -m --cpus               # CPUs on dedicated CPU nodes
+vq -m --cpus --gpu-cpus    # also include CPUs on Slurm GPU nodes
+vq -m --cpus --ws-cpus     # also include workstation CPU estimates
+vq -m --all-cpus           # all CPU sources plus GPU inventory
 vq -m --gpus               # GPU inventory only
 vq -m -g a100 -c 4         # four free cards of the same model on one machine
 vq -m --json               # models and errors, with per-node locations

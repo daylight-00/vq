@@ -30,6 +30,15 @@ struct Cli {
     /// Show CPU models only
     #[arg(long,requires="models",conflicts_with_all=["gpus","gpu","count"])]
     cpus: bool,
+    /// Include CPUs on Slurm GPU nodes in capacity totals
+    #[arg(long, conflicts_with_all=["mode","mine","identity","direct","gpus"])]
+    gpu_cpus: bool,
+    /// Include estimated workstation CPU capacity
+    #[arg(long, requires="models", conflicts_with_all=["gpus","gpu","count"])]
+    ws_cpus: bool,
+    /// Include both GPU-node and workstation CPUs
+    #[arg(long, requires="models", conflicts_with_all=["gpus","gpu","count"])]
+    all_cpus: bool,
     /// Show GPU models only
     #[arg(long, requires = "models")]
     gpus: bool,
@@ -125,6 +134,12 @@ struct Cli {
 }
 
 impl Cli {
+    fn include_gpu_cpus(&self) -> bool {
+        self.gpu_cpus || self.all_cpus
+    }
+    fn include_ws_cpus(&self) -> bool {
+        self.ws_cpus || self.all_cpus
+    }
     fn visual(&self) -> bool {
         self.pretty
             || self.width.is_some()
@@ -216,6 +231,13 @@ async fn execute(mut args: Cli) -> Result<ExitCode> {
         let h = hosts
             .get(name)
             .with_context(|| format!("unknown host {name}"))?;
+        if args.models
+            && !models::want_gpu(&args)
+            && !args.include_ws_cpus()
+            && matches!(h.kind, Kind::Workstation { .. })
+        {
+            continue;
+        }
         if (args.direct || args.last_known)
             && args.targets.is_empty()
             && !matches!(&h.kind,Kind::Slurm{fallback_nodes,..} if !fallback_nodes.is_empty())
@@ -237,7 +259,10 @@ async fn execute(mut args: Cli) -> Result<ExitCode> {
             selected.insert(name, h);
         }
     }
-    ensure!(!selected.is_empty(), "no Slurm host selected");
+    ensure!(
+        args.models || !selected.is_empty(),
+        "no Slurm host selected"
+    );
     let selected = selected.into_iter().collect::<Vec<_>>();
     let args = &args;
     let mut pending = stream::iter(

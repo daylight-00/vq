@@ -33,7 +33,7 @@ pub fn command(h: &Host, args: &Cli) -> String {
         Kind::Slurm { .. } => format!("set -e\n{}\n{SPECS}", query::SLURM),
         Kind::Workstation { .. } => {
             let mut cmd = String::from("set -e\n");
-            if want_cpu(args) {
+            if want_cpu(args) && args.include_ws_cpus() {
                 cmd.push_str(CPU)
             }
             cmd.push_str("\necho @GPU\n");
@@ -86,6 +86,8 @@ pub fn parse(data: &str, h: &Host, args: &Cli) -> Result<Rows> {
                 .filter_map(|l| Some((field(l, "NodeName=")?, l)))
                 .collect();
             let config = Cli {
+                // GPU availability still depends on effective idle CPU counts.
+                gpu_cpus: true,
                 nodes: true,
                 ..Default::default()
             };
@@ -112,7 +114,7 @@ pub fn parse(data: &str, h: &Host, args: &Cli) -> Result<Rows> {
                     .first()
                     .is_some_and(|s| matches!(s.trim_end_matches('-'), "idle" | "mixed"));
                 let idle = total.saturating_sub(cpu_allocated);
-                if want_cpu(args) {
+                if want_cpu(args) && (gpus.is_empty() || args.include_gpu_cpus()) {
                     let sockets = field(line, "Sockets=").unwrap_or("?");
                     let cores = field(line, "CoresPerSocket=").unwrap_or("?");
                     let threads = field(line, "ThreadsPerCore=").unwrap_or("?");
@@ -171,7 +173,7 @@ pub fn parse(data: &str, h: &Host, args: &Cli) -> Result<Rows> {
             let (cpu, gpu) = data
                 .split_once("@GPU\n")
                 .context("missing workstation inventory")?;
-            if want_cpu(args) {
+            if want_cpu(args) && args.include_ws_cpus() {
                 let [name, start, end, n] = query::fields(cpu.lines())?;
                 let model = cpu_name(h, "local", "").unwrap_or_else(|| {
                     name.replace("(R)", "")
@@ -515,7 +517,23 @@ NodeName=n2 Sockets=2 CoresPerSocket=4 ThreadsPerCore=1 RealMemory=65536
 ";
         let mut result = vec![];
         for name in ["east", "west"] {
-            for r in parse(data, &host, &Cli::default()).unwrap() {
+            let defaults = parse(data, &host, &Cli::default()).unwrap();
+            assert_eq!(defaults.len(), 2);
+            assert!(
+                defaults
+                    .iter()
+                    .all(|r| matches!(r, Row::Hardware(d) if d.resource == "GPU"))
+            );
+            for r in parse(
+                data,
+                &host,
+                &Cli {
+                    gpu_cpus: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            {
                 let Row::Hardware(d) = r else { panic!() };
                 result.push((name.into(), d))
             }
@@ -557,7 +575,18 @@ NodeName=n2 Sockets=2 CoresPerSocket=4 ThreadsPerCore=1 RealMemory=65536
     fn workstation_cpu_and_gpu_counts() {
         let host: Host = toml::from_str("kind='workstation'").unwrap();
         let data = "My CPU\ncpu 1 0 0 10\ncpu 2 0 0 13\n8\n@GPU\n0, A, Test, 2, 8192, 0\n1, B, Test, 1, 8192, 0\n---apps---\nB, 10";
-        let args = Cli::default();
+        assert!(!command(&host, &Cli::default()).contains("/proc/stat"));
+        let defaults = parse(data, &host, &Cli::default()).unwrap();
+        assert_eq!(defaults.len(), 2);
+        assert!(
+            defaults
+                .iter()
+                .all(|r| matches!(r, Row::Hardware(d) if d.resource == "GPU"))
+        );
+        let args = Cli {
+            ws_cpus: true,
+            ..Default::default()
+        };
         let items = parse(data, &host, &args)
             .unwrap()
             .into_iter()

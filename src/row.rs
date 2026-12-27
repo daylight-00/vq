@@ -216,7 +216,11 @@ impl Row {
                     } else {
                         models.join(", ")
                     },
-                    format!("{cpu_allocated}/{cpu_total}"),
+                    if *cpu_total == 0 {
+                        "-".into()
+                    } else {
+                        format!("{cpu_allocated}/{cpu_total}")
+                    },
                     if notes.is_empty() {
                         "-".into()
                     } else {

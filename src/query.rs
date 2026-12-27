@@ -332,8 +332,10 @@ pub fn slurm(data: &str, exclude: &[String], args: &Cli) -> Result<Rows> {
         }
         let key = (parts.join(","), args.nodes.then(|| name.to_owned()));
         let group = groups.entry(key).or_insert_with(Group::default);
-        group.allocated += alloc;
-        group.total += total;
+        if matching.is_empty() || args.include_gpu_cpus() {
+            group.allocated += alloc;
+            group.total += total;
+        }
         for (model, size, free) in matching {
             let entry = group.models.entry(model.to_owned()).or_default();
             entry.total += size;
@@ -379,7 +381,7 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(
             rows[0].cells(),
-            ["batch,shared", "a 1/3, b 2/2", "4/8", "n1/a=1 n1/b=2"]
+            ["batch,shared", "a 1/3, b 2/2", "-", "n1/a=1 n1/b=2"]
         );
         assert_eq!(
             slurm(
@@ -394,6 +396,19 @@ mod tests {
                 .cells()[0],
             "batch"
         );
+    }
+    #[test]
+    fn mixed_partition_counts_only_dedicated_cpus_by_default() {
+        let data = format!("{NODE}\nn2 batch up idle 0/16/0/16 (null) (null)");
+        for (gpu_cpus, expected) in [(false, "0/16"), (true, "4/24")] {
+            let args = Cli {
+                gpu_cpus,
+                ..Default::default()
+            };
+            let rows = slurm(&data, &[], &args).unwrap();
+            assert_eq!(rows[0].cells()[2], expected);
+            assert_eq!(rows[0].cells()[1], "a 1/3, b 2/2");
+        }
     }
     #[test]
     fn blocked_nodes_are_not_free() {
@@ -436,7 +451,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(rows[0].cells(), ["p", "gpu 2/2", "0/8", "n1 idle"]);
+        assert_eq!(rows[0].cells(), ["p", "gpu 2/2", "-", "n1 idle"]);
     }
     #[test]
     fn idle_thresholds_and_processes() {

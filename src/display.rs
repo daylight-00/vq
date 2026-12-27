@@ -297,6 +297,10 @@ impl Screen {
     }
     fn slurm(&mut self, name: &str, rows: &[Row], args: &Cli) {
         let (mut busy, mut total, mut free, mut cpu, mut cores) = (0, 0, 0, 0, 0);
+        let show_cpu = self.width >= 60
+            && rows
+                .iter()
+                .any(|r| matches!(r, Row::Slurm { cpu_total, .. } if *cpu_total > 0));
         let wide = self.width >= 90;
         let mut body = vec![];
         let mut prev = "";
@@ -361,15 +365,15 @@ impl Screen {
                 } else {
                     avail.to_string()
                 });
-                if self.width >= 60 {
-                    cells.push(if first {
+                if show_cpu {
+                    cells.push(if first && *cpu_total > 0 {
                         format!("{cpu_allocated}/{cpu_total}")
                     } else {
                         String::new()
                     })
                 }
-                if wide {
-                    cells.push(if first {
+                if wide && show_cpu {
+                    cells.push(if first && *cpu_total > 0 {
                         meter(*cpu_allocated, *cpu_total, 0, 8)
                     } else {
                         String::new()
@@ -407,7 +411,7 @@ impl Screen {
         if blocked > 0 {
             summary.push_str(&format!("  {blocked} blocked"))
         }
-        if self.width >= 90 {
+        if wide && show_cpu {
             summary.push_str(&format!("   CPU {cpu}/{cores}"))
         }
         self.title(name, &summary);
@@ -423,10 +427,10 @@ impl Screen {
             headers.push("LOAD")
         }
         headers.extend(["USED", "FREE"]);
-        if self.width >= 60 {
+        if show_cpu {
             headers.push("CPU")
         }
-        if wide {
+        if wide && show_cpu {
             headers.push("CPU USE")
         }
         headers.push(if args.nodes {
