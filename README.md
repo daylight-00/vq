@@ -225,6 +225,30 @@ Estimates stay separate from scheduler allocations. A configured fallback
 can provide estimated GPU counts during outages. CPU counts require the
 controller. Cross-host grouping cannot be combined with --stream.
 
+### Fixed model order
+
+By default, `vq -m` sorts each section by free capacity. To keep rows in
+a stable order, put `config.order.toml` beside `config.toml` or
+`hosts.order.toml` beside `hosts.ini`. Use full model labels, ignoring case.
+
+```toml
+gpu_arch = ["Hopper", "Ampere"]
+cpu_arch = [["Genoa", "Sapphire Rapids"], ["Rome"]]
+
+[gpu]
+"NVIDIA A100 PCIe 80GB" = { arch="Ampere", sm=108, vram_gb=80 }
+
+[cpu]
+"AMD EPYC 7542" = { arch="Rome", cores=32, base_mhz=2900 }
+```
+
+Earlier architecture tiers come first. Within a tier GPUs sort by descending
+SM count then nominal VRAM. CPUs sort by descending physical cores per
+socket then base clock. Model names break ties. Unlisted labels follow
+in alphabetical order, with unknown models last. Leave a resource section
+empty to keep sorting that resource by free capacity. Filtering preserves
+the configured order, including in JSON.
+
 ## Identities, ownership and policy
 
 A cluster can have multiple monitored Slurm usernames. All queries use the

@@ -349,12 +349,11 @@ fn aggregate(args: &Cli, items: Vec<(String, Device)>) -> Vec<Group> {
             output.push(g)
         }
     }
-    output.sort_by_key(|g| {
+    output.sort_by_cached_key(|g| {
         (
             g.resource != "GPU",
             g.estimated,
-            std::cmp::Reverse(g.free),
-            g.model.clone(),
+            args.ordering.key(g.resource, &g.model, g.free),
         )
     });
     output

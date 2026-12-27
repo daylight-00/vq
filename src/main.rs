@@ -4,6 +4,7 @@ mod fallback;
 mod health;
 mod models;
 mod nvml;
+mod ordering;
 mod policy;
 mod query;
 mod row;
@@ -24,6 +25,8 @@ use std::{
 #[derive(Parser, Default)]
 #[command(version, about)]
 struct Cli {
+    #[arg(skip)]
+    ordering: ordering::Ordering,
     /// Group CPU and GPU capacity by model across hosts
     #[arg(short='m',long,conflicts_with_all=["mode","mine","identity","stream","direct","last_known"])]
     models: bool,
@@ -207,6 +210,9 @@ async fn execute(mut args: Cli) -> Result<ExitCode> {
         config::init(&path).with_context(|| format!("cannot create {}", path.display()))?;
         println!("Created {}", path.display());
         return Ok(ExitCode::SUCCESS);
+    }
+    if args.models {
+        args.ordering = ordering::Ordering::load(&path)?;
     }
     let hosts = config::read(&path).with_context(|| path.display().to_string())?;
     if let Some(name) = args.submit {
